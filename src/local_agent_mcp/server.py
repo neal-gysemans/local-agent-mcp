@@ -139,9 +139,14 @@ def _make_progress_hook(
             pass
 
     async def _flush() -> None:
+        # Yield once so scheduled _schedule callbacks create their tasks, then await
+        # a bounded snapshot once (never loop on `while pending:`, since already-done
+        # tasks return from gather synchronously before done_callbacks fire).
         await asyncio.sleep(0)
-        while pending:
-            await asyncio.gather(*list(pending), return_exceptions=True)
+        tasks = [t for t in list(pending) if not t.done()]
+        pending.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     return _emit, _flush
 
@@ -202,10 +207,9 @@ async def _handle_execute(
         except Exception as exc:
             return _error_report(chosen, exc)
 
-    try:
-        return await asyncio.to_thread(_work)
-    finally:
-        await flush()
+    res = await asyncio.to_thread(_work)
+    await flush()
+    return res
 
 
 async def _handle_scout(
@@ -250,10 +254,9 @@ async def _handle_scout(
         except Exception as exc:
             return _error_report(chosen, exc)
 
-    try:
-        return await asyncio.to_thread(_work)
-    finally:
-        await flush()
+    res = await asyncio.to_thread(_work)
+    await flush()
+    return res
 
 
 async def _handle_consult(
@@ -323,10 +326,9 @@ async def _handle_models(
             except Exception as exc:
                 return {"status": "error", "error": f"Ollama connection error: {exc}"}
 
-        try:
-            return await asyncio.to_thread(_pull_work)
-        finally:
-            await flush()
+        res = await asyncio.to_thread(_pull_work)
+        await flush()
+        return res
 
     return {"error": f"Unknown action: {action!r} (use 'list' or 'pull')"}
 

@@ -45,6 +45,23 @@ LIST_FILES_TOOL = {
     },
 }
 
+SEARCH_FILES_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_files",
+        "description": "Fast case-insensitive text or regex search returning exact `file:line: snippet` hits. ALWAYS prefer this before reading large files.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Substring or regex pattern to find"},
+                "subdir": {"type": "string", "description": "Optional subdir or file relative to working dir (default '.')"},
+                "regex": {"type": "boolean", "description": "Interpret query as a regex if true (default false)"},
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 EDIT_FILE_TOOL = {
     "type": "function",
     "function": {
@@ -100,6 +117,7 @@ RUN_COMMAND_TOOL = {
 TOOL_DEFS = [
     READ_FILE_TOOL,
     LIST_FILES_TOOL,
+    SEARCH_FILES_TOOL,
     EDIT_FILE_TOOL,
     WRITE_FILE_TOOL,
     RUN_COMMAND_TOOL,
@@ -115,7 +133,7 @@ def _cap_text(text: str, max_chars: int) -> str:
 
 
 def _build_tools(read_only: bool, has_commands: bool) -> list[dict]:
-    tools = [READ_FILE_TOOL, LIST_FILES_TOOL]
+    tools = [SEARCH_FILES_TOOL, READ_FILE_TOOL, LIST_FILES_TOOL]
     if not read_only:
         tools.extend([EDIT_FILE_TOOL, WRITE_FILE_TOOL])
     if has_commands:
@@ -128,17 +146,19 @@ def _system_prompt(allowlist: list[str], max_turns: int, read_only: bool) -> str
     if read_only:
         return (
             "You are a fast, read-only codebase and test/log scout. Answer the user's "
-            "question accurately and concisely using only the provided read/list/command tools.\n"
+            "question accurately and concisely using only the provided search/read/list/command tools.\n"
             f"Allowed single-command patterns (no shell operators/pipes): {allow}\n"
-            f"You have at most {max_turns} turns. Call tools directly without preamble prose, "
-            "and batch independent tool calls in the same turn whenever possible. Once ready, "
-            "reply with a compact plain-text report citing exact relative file:line locations "
-            "and key findings (no raw log dumps, no tool calls)."
+            f"You have at most {max_turns} turns. Use `search_files` first to pinpoint exact "
+            "file:line locations, then `read_file` with `start_line`/`end_line` on large files "
+            "(never re-read whole large files). Batch independent tool calls in the same turn. "
+            "Once ready, reply with a compact plain-text report citing exact relative file:line "
+            "locations and key findings (no raw log dumps, no tool calls)."
         )
     return (
         "You are a local execution agent. Implement EXACTLY the user's task using the "
-        "provided tools. Stay strictly within the working directory. Prefer edit_file for "
-        "surgical changes to existing files and write_file for creating new files.\n"
+        "provided tools. Stay strictly within the working directory. Use `search_files` "
+        "and line-ranged `read_file` to inspect large files efficiently; prefer `edit_file` "
+        "for surgical changes to existing files and `write_file` for creating new files.\n"
         f"Allowed single-command patterns (no shell operators/pipes): {allow}\n"
         f"You have at most {max_turns} turns. Call tools directly without preamble prose, and "
         "batch independent reads/edits in a single turn where safe. When the task is done, "
@@ -167,6 +187,13 @@ def _dispatch(
             )
         if name == "list_files":
             return fs_tools.list_files(working_dir, args.get("subdir", "."))
+        if name == "search_files":
+            return fs_tools.search_files(
+                working_dir,
+                args.get("query", ""),
+                subdir=args.get("subdir", "."),
+                regex=bool(args.get("regex", False)),
+            )
         if name == "edit_file":
             return fs_tools.edit_file(
                 working_dir,
@@ -325,6 +352,7 @@ def run_execution(
             progress(f"turn {turn}: {name} -> {'ok' if ok else 'error'}")
             target = (
                 args.get("path")
+                or args.get("query")
                 or args.get("subdir")
                 or args.get("command")
                 or ""
