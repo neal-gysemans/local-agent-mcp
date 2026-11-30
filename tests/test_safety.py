@@ -1,6 +1,6 @@
 import os
 import pytest
-from local_agent_mcp.safety import resolve_within, command_allowed, PathEscapeError
+from local_agent_mcp.safety import PathEscapeError, command_allowed, resolve_within
 
 
 def test_resolve_within_allows_child(tmp_path):
@@ -15,7 +15,7 @@ def test_resolve_within_rejects_parent_escape(tmp_path):
 
 def test_resolve_within_rejects_absolute_outside(tmp_path):
     with pytest.raises(PathEscapeError):
-        resolve_within(str(tmp_path), "C:/Windows/system32/x.txt")
+        resolve_within(str(tmp_path), "/etc/hosts")
 
 
 def test_command_allowed_prefix_glob():
@@ -29,3 +29,8 @@ def test_command_allowed_rejects_unlisted():
 
 def test_command_allowed_empty_list_denies_all():
     assert command_allowed("pytest", []) is False
+
+
+def test_command_allowed_rejects_bare_wildcard():
+    assert command_allowed("rm -rf /", ["*"]) is False
+    assert command_allowed("pytest", ["***"]) is False

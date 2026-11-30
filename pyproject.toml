@@ -1,7 +1,7 @@
 [project]
 name = "local-agent-mcp"
-version = "0.1.0"
-description = "MCP server that lets Claude offload work to a local Ollama model"
+version = "0.2.0"
+description = "MCP server offloading high-output coding and noisy test/log scouting to local Ollama models"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.2.0",

@@ -24,9 +24,19 @@ def resolve_within(working_dir: str, path: str) -> str:
     return candidate
 
 
-def command_allowed(command: str, allowlist: list[str]) -> bool:
-    """Return True if `command` matches any glob pattern in `allowlist`.
+def _is_unbounded_wildcard(pattern: str) -> bool:
+    stripped = pattern.strip()
+    return bool(stripped) and set(stripped) == {"*"}
 
-    An empty allowlist denies everything (files-only mode).
+
+def command_allowed(command: str, allowlist: list[str]) -> bool:
+    """Return True if `command` matches any non-wildcard-only glob pattern in `allowlist`.
+
+    An empty allowlist denies everything (files-only mode), and bare `*` patterns
+    are rejected as defense-in-depth.
     """
-    return any(fnmatch.fnmatch(command, pattern) for pattern in allowlist)
+    cmd = command.strip()
+    if not cmd or not allowlist:
+        return False
+    valid_patterns = [p for p in allowlist if p.strip() and not _is_unbounded_wildcard(p)]
+    return any(fnmatch.fnmatch(cmd, pattern) for pattern in valid_patterns)
