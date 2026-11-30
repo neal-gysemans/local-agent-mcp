@@ -1,11 +1,17 @@
 import json
+import os
 from typing import Callable, Optional
 
-from . import fs_tools
+from . import fs_tools, safety
 
 HARD_TURN_CAP = 6
 SCOUT_TURN_CAP = 6
 REPORT_CMD_PREVIEW_CHARS = 800
+SCOUT_CMD_PREVIEW_CHARS = 400
+TOTAL_CMD_PREVIEW_BUDGET = 3_200
+SUMMARY_MAX_CHARS = 4_000
+CMD_MAX_CHARS = 200
+TARGET_MAX_CHARS = 200
 
 READ_FILE_TOOL = {
     "type": "function",
@@ -77,7 +83,10 @@ RUN_COMMAND_TOOL = {
     "type": "function",
     "function": {
         "name": "run_command",
-        "description": "Run a shell command inside the working directory. Only commands matching the allowlist run.",
+        "description": (
+            "Run a single allowlisted command inside the working directory "
+            "(shell=False: no chaining with &&/;/||, pipes, or redirection)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -97,6 +106,14 @@ TOOL_DEFS = [
 ]
 
 
+def _cap_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return fs_tools.truncate_middle(text, max_chars)
+
+
 def _build_tools(read_only: bool, has_commands: bool) -> list[dict]:
     tools = [READ_FILE_TOOL, LIST_FILES_TOOL]
     if not read_only:
@@ -112,7 +129,7 @@ def _system_prompt(allowlist: list[str], max_turns: int, read_only: bool) -> str
         return (
             "You are a fast, read-only codebase and test/log scout. Answer the user's "
             "question accurately and concisely using only the provided read/list/command tools.\n"
-            f"Allowed command patterns: {allow}\n"
+            f"Allowed single-command patterns (no shell operators/pipes): {allow}\n"
             f"You have at most {max_turns} turns. Call tools directly without preamble prose, "
             "and batch independent tool calls in the same turn whenever possible. Once ready, "
             "reply with a compact plain-text report citing exact relative file:line locations "
@@ -122,7 +139,7 @@ def _system_prompt(allowlist: list[str], max_turns: int, read_only: bool) -> str
         "You are a local execution agent. Implement EXACTLY the user's task using the "
         "provided tools. Stay strictly within the working directory. Prefer edit_file for "
         "surgical changes to existing files and write_file for creating new files.\n"
-        f"Allowed command patterns: {allow}\n"
+        f"Allowed single-command patterns (no shell operators/pipes): {allow}\n"
         f"You have at most {max_turns} turns. Call tools directly without preamble prose, and "
         "batch independent reads/edits in a single turn where safe. When the task is done, "
         "reply with a brief plain-text summary (no tool calls) describing what you changed "
@@ -138,39 +155,43 @@ def _dispatch(
     timeout: int,
     read_only: bool,
 ) -> dict:
-    if read_only and name in {"write_file", "edit_file"}:
-        return {"ok": False, "error": f"Tool {name!r} is disabled in read-only mode"}
-    if name == "read_file":
-        return fs_tools.read_file(
-            working_dir,
-            args.get("path", ""),
-            start_line=args.get("start_line"),
-            end_line=args.get("end_line"),
-        )
-    if name == "list_files":
-        return fs_tools.list_files(working_dir, args.get("subdir", "."))
-    if name == "edit_file":
-        return fs_tools.edit_file(
-            working_dir,
-            args.get("path", ""),
-            args.get("old_text", ""),
-            args.get("new_text", ""),
-            bool(args.get("replace_all", False)),
-        )
-    if name == "write_file":
-        return fs_tools.write_file(
-            working_dir,
-            args.get("path", ""),
-            args.get("content", ""),
-        )
-    if name == "run_command":
-        return fs_tools.run_command(
-            working_dir,
-            args.get("command", ""),
-            allowlist,
-            timeout,
-        )
-    return {"ok": False, "error": f"Unknown tool: {name}"}
+    try:
+        if read_only and name in {"write_file", "edit_file"}:
+            return {"ok": False, "error": f"Tool {name!r} is disabled in read-only mode"}
+        if name == "read_file":
+            return fs_tools.read_file(
+                working_dir,
+                args.get("path", ""),
+                start_line=args.get("start_line"),
+                end_line=args.get("end_line"),
+            )
+        if name == "list_files":
+            return fs_tools.list_files(working_dir, args.get("subdir", "."))
+        if name == "edit_file":
+            return fs_tools.edit_file(
+                working_dir,
+                args.get("path", ""),
+                args.get("old_text", ""),
+                args.get("new_text", ""),
+                bool(args.get("replace_all", False)),
+            )
+        if name == "write_file":
+            return fs_tools.write_file(
+                working_dir,
+                args.get("path", ""),
+                args.get("content", ""),
+            )
+        if name == "run_command":
+            return fs_tools.run_command(
+                working_dir,
+                args.get("command", ""),
+                allowlist,
+                timeout,
+                read_only=read_only,
+            )
+        return {"ok": False, "error": f"Unknown tool: {name}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def run_execution(
@@ -186,6 +207,30 @@ def run_execution(
     include_transcript: bool = False,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> dict:
+    files_changed: list[str] = []
+    commands_run: list[dict] = []
+    steps: list[dict] = []
+    transcript: list[dict] = []
+
+    def _finalize(status: str, summary: str, turns_used: int) -> dict:
+        out: dict = {
+            "status": status,
+            "model": model,
+            "turns_used": turns_used,
+            "summary": _cap_text(summary, SUMMARY_MAX_CHARS),
+            "files_changed": files_changed,
+            "commands_run": commands_run,
+            "steps": steps,
+        }
+        if include_transcript:
+            out["transcript"] = transcript
+        return out
+
+    try:
+        normalized_wd = safety.normalize_working_dir(working_dir)
+    except safety.PathEscapeError as exc:
+        return _finalize("error", f"Invalid working_dir: {exc}", 0)
+
     cap = SCOUT_TURN_CAP if read_only else HARD_TURN_CAP
     turns = max(1, min(max_turns, cap))
     tools = _build_tools(read_only=read_only, has_commands=bool(command_allowlist))
@@ -204,29 +249,12 @@ def run_execution(
             "content": task,
         },
     ]
-    files_changed: list[str] = []
-    commands_run: list[dict] = []
-    steps: list[dict] = []
-    transcript: list[dict] = []
     skip_count = 0
+    cmd_preview_budget_used = 0
 
     def _record_file(path: str) -> None:
         if path not in files_changed:
             files_changed.append(path)
-
-    def _finalize(status: str, summary: str, turns_used: int) -> dict:
-        out: dict = {
-            "status": status,
-            "model": model,
-            "turns_used": turns_used,
-            "summary": summary,
-            "files_changed": files_changed,
-            "commands_run": commands_run,
-            "steps": steps,
-        }
-        if include_transcript:
-            out["transcript"] = transcript
-        return out
 
     for turn in range(1, turns + 1):
         try:
@@ -243,16 +271,23 @@ def run_execution(
 
         if not tool_calls:
             is_last_turn = turn == turns
-            has_done_work = len(steps) > 0
+            has_done_work = any(s["ok"] for s in steps)
             if not is_last_turn and not has_done_work:
                 skip_count += 1
                 progress(f"turn {turn}: no tool calls (skip #{skip_count}), nudging model")
                 tool_names = ", ".join(t["function"]["name"] for t in tools)
                 if skip_count == 1:
-                    nudge = (
-                        f"You have not called any tools yet. You MUST call a tool to make "
-                        f"progress. Available tools: {tool_names}. Call one now."
-                    )
+                    if steps:
+                        nudge = (
+                            f"Your previous tool call(s) failed and no tool has succeeded yet. "
+                            f"You MUST call a valid tool to make progress. "
+                            f"Available tools: {tool_names}. Call one now."
+                        )
+                    else:
+                        nudge = (
+                            f"You have not called any tools yet. You MUST call a tool to make "
+                            f"progress. Available tools: {tool_names}. Call one now."
+                        )
                 else:
                     nudge = (
                         f"STOP. You are ignoring your tools. This is attempt {skip_count}. "
@@ -267,17 +302,21 @@ def run_execution(
             summary = msg.get("content", "")
             status = "completed" if has_done_work else "unverified"
             if status == "unverified":
-                summary = "[WARNING: no tools were used — task may not be complete] " + summary
+                if steps:
+                    summary = "[WARNING: no tool calls succeeded — task may not be complete] " + summary
+                else:
+                    summary = "[WARNING: no tools were used — task may not be complete] " + summary
             return _finalize(status, summary, turn)
 
         for call in tool_calls:
             fn = call["function"]
             name = fn["name"]
-            args = fn.get("arguments", {}) or {}
+            raw_args = fn.get("arguments")
+            args = raw_args if isinstance(raw_args, dict) else {}
             result = _dispatch(
                 name,
                 args,
-                working_dir,
+                normalized_wd,
                 command_allowlist,
                 command_timeout,
                 read_only,
@@ -290,9 +329,16 @@ def run_execution(
                 or args.get("command")
                 or ""
             )
-            step_entry: dict = {"turn": turn, "tool": name, "target": target, "ok": ok}
+            step_entry: dict = {
+                "turn": turn,
+                "tool": name,
+                "target": _cap_text(str(target), TARGET_MAX_CHARS),
+                "ok": ok,
+            }
+            if "exit_code" in result:
+                step_entry["exit_code"] = result["exit_code"]
             if not ok and result.get("error"):
-                step_entry["error"] = fs_tools.truncate_middle(str(result["error"]), 200)
+                step_entry["error"] = _cap_text(str(result["error"]), 200)
             steps.append(step_entry)
             if include_transcript:
                 transcript.append({"turn": turn, "tool": name, "args": args, "result": result})
@@ -300,18 +346,65 @@ def run_execution(
             if name in {"write_file", "edit_file"} and ok:
                 _record_file(result["path"])
             if name == "run_command" and ok:
-                commands_run.append({
-                    "command": args.get("command", ""),
-                    "exit_code": result["exit_code"],
-                    "stdout": fs_tools.truncate_middle(result["stdout"], REPORT_CMD_PREVIEW_CHARS),
-                    "stderr": fs_tools.truncate_middle(result["stderr"], REPORT_CMD_PREVIEW_CHARS),
-                })
+                exit_code = result["exit_code"]
+                cmd_entry: dict = {
+                    "command": _cap_text(str(args.get("command", "")), CMD_MAX_CHARS),
+                    "exit_code": exit_code,
+                }
+                if read_only and exit_code == 0:
+                    pass  # omit stdout/stderr on clean exit in local_scout
+                elif cmd_preview_budget_used < TOTAL_CMD_PREVIEW_BUDGET:
+                    per_stream_cap = (
+                        SCOUT_CMD_PREVIEW_CHARS if read_only else REPORT_CMD_PREVIEW_CHARS
+                    )
+                    remaining = TOTAL_CMD_PREVIEW_BUDGET - cmd_preview_budget_used
+                    out_preview = _cap_text(
+                        str(result.get("stdout", "")),
+                        min(per_stream_cap, remaining),
+                    )
+                    cmd_preview_budget_used += len(out_preview)
+                    rem_after_out = TOTAL_CMD_PREVIEW_BUDGET - cmd_preview_budget_used
+                    err_preview = (
+                        _cap_text(
+                            str(result.get("stderr", "")),
+                            min(per_stream_cap, rem_after_out),
+                        )
+                        if rem_after_out > 0
+                        else ""
+                    )
+                    cmd_preview_budget_used += len(err_preview)
+                    cmd_entry["stdout"] = out_preview
+                    cmd_entry["stderr"] = err_preview
+                commands_run.append(cmd_entry)
+
             messages.append({
                 "role": "tool",
                 "name": name,
                 "tool_name": name,
                 "content": json.dumps(result, ensure_ascii=False),
             })
+
+    # Final-turn synthesis: tool calls ran on turn == turns, so synthesize plain-text findings.
+    has_done_work = any(s["ok"] for s in steps)
+    synth_prompt = (
+        "Turn budget reached. Do NOT call any tools; reply with a concise "
+        "plain-text summary of your findings or changes so far."
+    )
+    synth_summary = ""
+    try:
+        synth_msg = client.chat(
+            model=model,
+            messages=messages + [{"role": "user", "content": synth_prompt}],
+            tools=None,
+        )
+        synth_summary = (synth_msg.get("content") or "").strip()
+    except Exception:
+        synth_summary = ""
+
+    if synth_summary:
+        progress(f"turn {turns}: synthesized final summary")
+        final_status = "completed" if (read_only and has_done_work) else "turn_limit_reached"
+        return _finalize(final_status, synth_summary, turns)
 
     progress(f"turn limit ({turns}) reached")
     return _finalize(

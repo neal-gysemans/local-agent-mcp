@@ -4,16 +4,14 @@ from typing import Any, Callable, Optional
 
 import ollama
 
-_FUNC_BLOCK_RE = re.compile(
-    r"(?:<tool_call>\s*)?<function=([A-Za-z0-9_.-]+)>(.*?)</function>(?:\s*</tool_call>)?",
+_TOP_LEVEL_TOKEN_RE = re.compile(
+    r"(?P<fence>`{3,}[\s\S]*?`{3,}|~{3,}[\s\S]*?~{3,}|`{2,}[\s\S]*?`{2,}|`[^`\r\n]+`|`[^`]*?</(?:function|tool_call)>\s*`)"
+    r"|(?P<xml_call>(?:<tool_call>\s*)?<function=(?P<fn_name>[A-Za-z0-9_.-]+)>(?P<fn_body>[\s\S]*?)</function>(?:\s*</tool_call>)?)"
+    r"|(?P<json_call><tool_call>\s*(?P<json_body>\{[\s\S]*?\})\s*</tool_call>)",
     re.DOTALL,
 )
 _PARAM_BLOCK_RE = re.compile(
-    r"<parameter=([A-Za-z0-9_.-]+)>(.*?)</parameter>",
-    re.DOTALL,
-)
-_JSON_TOOL_CALL_RE = re.compile(
-    r"<tool_call>\s*(\{.*?\})\s*</tool_call>",
+    r"<parameter=([A-Za-z0-9_.-]+)>(.*?)</parameter>(?=\s*(?:<parameter=|</function>))",
     re.DOTALL,
 )
 _INT_PARAMS = frozenset({"start_line", "end_line"})
@@ -37,9 +35,23 @@ def _normalize_arguments(raw_args: Any) -> dict:
         return {}
 
 
+def _strip_single_newline_pair(raw_val: str) -> str:
+    if raw_val.startswith("\r\n"):
+        val = raw_val[2:]
+    elif raw_val.startswith("\n"):
+        val = raw_val[1:]
+    else:
+        return raw_val
+
+    if val.endswith("\r\n"):
+        return val[:-2]
+    if val.endswith("\n"):
+        return val[:-1]
+    return val
+
+
 def _coerce_xml_param(key: str, raw_val: str) -> Any:
-    val = re.sub(r"^\r?\n", "", raw_val)
-    val = re.sub(r"\r?\n$", "", val)
+    val = _strip_single_newline_pair(raw_val)
     if key in _INT_PARAMS:
         s = val.strip()
         if s.lstrip("-").isdigit():
@@ -51,54 +63,75 @@ def _coerce_xml_param(key: str, raw_val: str) -> Any:
     return val
 
 
-def parse_inline_tool_calls(content: str) -> tuple[str, list[dict]]:
+def parse_inline_tool_calls(
+    content: str,
+    allowed_tools: Optional[set[str]] = None,
+) -> tuple[str, list[dict]]:
     """Fallback parser for Qwen3-Coder XML `<function=...>` or `<tool_call>{...}` tags
-    when prose precedes a tool call and Ollama leaves `message.tool_calls` empty."""
+    when prose precedes a tool call and Ollama leaves `message.tool_calls` empty.
+
+    Ignores fenced markdown code blocks and inline backtick spans so prose quoting
+    tool-call syntax is never executed, and filters by `allowed_tools` when provided.
+    """
     if not content or ("<function=" not in content and "<tool_call>" not in content):
         return content, []
 
     calls: list[dict] = []
-    cleaned = content
+    spans_to_strip: list[tuple[int, int]] = []
 
-    for match in _FUNC_BLOCK_RE.finditer(content):
-        fn_name = match.group(1).strip()
-        body = match.group(2)
-        args: dict[str, Any] = {}
-        for p_match in _PARAM_BLOCK_RE.finditer(body):
-            p_key = p_match.group(1).strip()
-            args[p_key] = _coerce_xml_param(p_key, p_match.group(2))
-        calls.append({"function": {"name": fn_name, "arguments": args}})
-
-    if calls:
-        cleaned = _FUNC_BLOCK_RE.sub("", cleaned)
-        cleaned = cleaned.replace("</tool_call>", "").replace("<tool_call>", "").strip()
-        return cleaned, calls
-
-    for match in _JSON_TOOL_CALL_RE.finditer(content):
-        try:
-            payload = json.loads(match.group(1))
-        except Exception:
+    for match in _TOP_LEVEL_TOKEN_RE.finditer(content):
+        kind = match.lastgroup
+        if kind == "fence":
             continue
-        if isinstance(payload, dict) and payload.get("name"):
+        if kind == "xml_call":
+            fn_name = match.group("fn_name").strip()
+            if allowed_tools is not None and fn_name not in allowed_tools:
+                continue
+            body_with_sentinel = match.group("fn_body") + "</function>"
+            args: dict[str, Any] = {}
+            for p_match in _PARAM_BLOCK_RE.finditer(body_with_sentinel):
+                p_key = p_match.group(1).strip()
+                args[p_key] = _coerce_xml_param(p_key, p_match.group(2))
+            calls.append({"function": {"name": fn_name, "arguments": args}})
+            spans_to_strip.append((match.start(), match.end()))
+        elif kind == "json_call":
+            try:
+                payload = json.loads(match.group("json_body"))
+            except Exception:
+                continue
+            if not (isinstance(payload, dict) and payload.get("name")):
+                continue
+            fn_name = str(payload["name"])
+            if allowed_tools is not None and fn_name not in allowed_tools:
+                continue
             calls.append({
                 "function": {
-                    "name": str(payload["name"]),
+                    "name": fn_name,
                     "arguments": _normalize_arguments(payload.get("arguments")),
                 }
             })
+            spans_to_strip.append((match.start(), match.end()))
 
-    if calls:
-        cleaned = _JSON_TOOL_CALL_RE.sub("", cleaned).strip()
+    if not calls:
+        return content, []
 
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans_to_strip:
+        parts.append(content[cursor:start])
+        cursor = end
+    parts.append(content[cursor:])
+    cleaned = "".join(parts).strip()
     return cleaned, calls
 
 
 class OllamaClient:
-    """Thin wrapper over the ollama Python client with explicit context sizing."""
+    """Thin wrapper over the ollama Python client with explicit timeout, num_ctx, and think=False."""
 
-    def __init__(self, host: str, num_ctx: int = 32768):
-        self._client = ollama.Client(host=host)
+    def __init__(self, host: str, num_ctx: int = 32768, timeout: float = 180.0):
+        self._client = ollama.Client(host=host, timeout=timeout)
         self._num_ctx = num_ctx
+        self._timeout = timeout
 
     def chat(
         self,
@@ -106,17 +139,31 @@ class OllamaClient:
         messages: list[dict],
         tools: Optional[list[dict]] = None,
         num_ctx: Optional[int] = None,
+        think: Optional[bool] = False,
     ) -> dict:
         """One chat round. Returns normalized 'message' dict with 'content' & 'tool_calls'."""
-        resp = self._client.chat(
-            model=model,
-            messages=messages,
-            tools=tools,
-            options={
+        chat_kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "options": {
                 "num_ctx": num_ctx or self._num_ctx,
                 "temperature": 0.1,
             },
-        )
+        }
+        if think is not None:
+            chat_kwargs["think"] = think
+
+        try:
+            resp = self._client.chat(**chat_kwargs)
+        except ollama.ResponseError as exc:
+            err_lower = str(exc).lower()
+            if think is not None and ("think" in err_lower or "reasoning" in err_lower):
+                chat_kwargs.pop("think", None)
+                resp = self._client.chat(**chat_kwargs)
+            else:
+                raise
+
         msg = resp["message"]
         raw_calls = msg.get("tool_calls") or []
         norm_calls = []
@@ -135,7 +182,17 @@ class OllamaClient:
 
         content = msg.get("content", "") or ""
         if not norm_calls and tools:
-            content, norm_calls = parse_inline_tool_calls(content)
+            allowed = {
+                t["function"]["name"]
+                for t in tools
+                if isinstance(t, dict)
+                and isinstance(t.get("function"), dict)
+                and t["function"].get("name")
+            }
+            content, norm_calls = parse_inline_tool_calls(
+                content,
+                allowed_tools=allowed if allowed else None,
+            )
 
         return {
             "role": msg.get("role", "assistant"),

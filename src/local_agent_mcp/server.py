@@ -1,5 +1,5 @@
 import asyncio
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 try:
     from mcp.server.mcpserver import Context, MCPServer
@@ -8,12 +8,15 @@ except ImportError:  # pragma: no cover - mcp 1.x fallback
     from mcp.server.fastmcp import Context, FastMCP as MCPServer
     ToolAnnotations = None
 
+from . import fs_tools
 from .config import Config, estimate_reclaimable_ram_gib, resolve_model
-from .executor import run_execution
+from .executor import SUMMARY_MAX_CHARS, run_execution
 from .ollama_client import OllamaClient
 
+CONSULT_RESPONSE_MAX_CHARS = 8_000
+
 CONFIG = Config.from_env()
-mcp = MCPServer("local-agent-mcp")
+_CLIENT_CACHE: dict[tuple[str, int, float], OllamaClient] = {}
 
 
 def _annotations(*, read_only: bool, destructive: bool = False):
@@ -26,58 +29,92 @@ def _annotations(*, read_only: bool, destructive: bool = False):
     )
 
 
-def _client() -> OllamaClient:
-    return OllamaClient(CONFIG.ollama_host, num_ctx=CONFIG.num_ctx)
+def _client(config: Optional[Config] = None) -> OllamaClient:
+    cfg = config if config is not None else CONFIG
+    key = (cfg.ollama_host, cfg.num_ctx, cfg.ollama_timeout)
+    cached = _CLIENT_CACHE.get(key)
+    if cached is None:
+        cached = OllamaClient(
+            cfg.ollama_host,
+            num_ctx=cfg.num_ctx,
+            timeout=cfg.ollama_timeout,
+        )
+        _CLIENT_CACHE[key] = cached
+    return cached
 
 
-def select_model(client, requested: Optional[str] = None, config: Config = CONFIG) -> str:
-    """Resolve `requested` (or 'auto') against installed/running Ollama models & RAM."""
-    req = (requested or config.default_model or "auto").strip()
+def _installed_sizes(models: list[dict]) -> dict[str, int]:
+    return {
+        m["name"]: int(m["size"])
+        for m in models
+        if m.get("name") and m.get("size") is not None
+    }
+
+
+def select_model(
+    client,
+    requested: Optional[str] = None,
+    config: Optional[Config] = None,
+) -> str:
+    """Resolve `requested` (or 'auto') against installed/running Ollama models, sizes & RAM."""
+    cfg = config if config is not None else CONFIG
+    req = (requested or cfg.default_model or "auto").strip()
     if req.lower() != "auto":
         return req
-    installed = [m["name"] for m in client.list_models() if m.get("name")]
+    models = client.list_models()
+    installed = [m["name"] for m in models if m.get("name")]
     running = client.list_running() if hasattr(client, "list_running") else []
     reclaimable = estimate_reclaimable_ram_gib()
     return resolve_model(
         req,
-        config,
+        cfg,
         installed=installed,
         running=running,
         reclaimable_gib=reclaimable,
+        installed_sizes=_installed_sizes(models),
     )
 
 
-def shape_models_list(client, config: Config = CONFIG) -> dict:
+def shape_models_list(client, config: Optional[Config] = None) -> dict:
     """Pure shaping helper (unit-tested): wrap installed/running models & auto-routing info."""
+    cfg = config if config is not None else CONFIG
     models = client.list_models()
     running = client.list_running() if hasattr(client, "list_running") else []
     reclaimable = estimate_reclaimable_ram_gib()
     installed_names = [m["name"] for m in models if m.get("name")]
     auto_selected = resolve_model(
         "auto",
-        config,
+        cfg,
         installed=installed_names,
         running=running,
         reclaimable_gib=reclaimable,
+        installed_sizes=_installed_sizes(models),
     )
     return {
         "models": models,
         "running": running,
         "reclaimable_ram_gib": reclaimable,
         "auto_selected_model": auto_selected,
-        "read_only": config.read_only,
+        "read_only": cfg.read_only,
     }
 
 
-def _make_progress_hook(ctx: Optional[Context]) -> Optional[Callable[[str], None]]:
+async def _noop_flush() -> None:
+    return None
+
+
+def _make_progress_hook(
+    ctx: Optional[Context],
+) -> tuple[Optional[Callable[[str], None]], Callable[[], Awaitable[None]]]:
     if ctx is None:
-        return None
+        return None, _noop_flush
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        return None
+        return None, _noop_flush
 
     step = 0
+    pending: set[asyncio.Task] = set()
 
     async def _safe_report(current: int, text: str) -> None:
         try:
@@ -85,18 +122,215 @@ def _make_progress_hook(ctx: Optional[Context]) -> Optional[Callable[[str], None
         except Exception:
             pass
 
+    def _schedule(current: int, text: str) -> None:
+        if loop.is_closed():
+            return
+        task = loop.create_task(_safe_report(current, text))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
     def _emit(msg: str) -> None:
         nonlocal step
         step += 1
         current = step
-        loop.call_soon_threadsafe(
-            lambda c=current, m=msg: asyncio.create_task(_safe_report(c, m))
-        )
+        try:
+            loop.call_soon_threadsafe(_schedule, current, msg)
+        except RuntimeError:
+            pass
 
-    return _emit
+    async def _flush() -> None:
+        await asyncio.sleep(0)
+        while pending:
+            await asyncio.gather(*list(pending), return_exceptions=True)
+
+    return _emit, _flush
 
 
-@mcp.tool(annotations=_annotations(read_only=False, destructive=False))
+def _cap_response(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return fs_tools.truncate_middle(text, max_chars)
+
+
+def _error_report(model_label: str, exc: Exception) -> dict:
+    return {
+        "status": "error",
+        "model": model_label,
+        "turns_used": 0,
+        "summary": _cap_response(f"Ollama connection error: {exc}", SUMMARY_MAX_CHARS),
+        "files_changed": [],
+        "commands_run": [],
+        "steps": [],
+    }
+
+
+async def _handle_execute(
+    *,
+    task: str,
+    working_dir: str,
+    command_allowlist: list[str],
+    model: Optional[str],
+    max_turns: int,
+    ctx: Optional[Context],
+    bound_config: Optional[Config],
+) -> dict:
+    cfg = bound_config if bound_config is not None else CONFIG
+    if cfg.read_only:
+        return {
+            "status": "refused",
+            "error": "local_execute is disabled because LOCAL_AGENT_READONLY=1 (use local_scout or local_consult).",
+        }
+
+    on_progress, flush = _make_progress_hook(ctx)
+
+    def _work() -> dict:
+        chosen = model or cfg.default_model or "auto"
+        try:
+            client = _client(cfg)
+            chosen = select_model(client, model, cfg)
+            return run_execution(
+                client=client,
+                model=chosen,
+                task=task,
+                working_dir=working_dir,
+                command_allowlist=command_allowlist,
+                max_turns=max_turns,
+                command_timeout=cfg.command_timeout,
+                read_only=False,
+                on_progress=on_progress,
+            )
+        except Exception as exc:
+            return _error_report(chosen, exc)
+
+    try:
+        return await asyncio.to_thread(_work)
+    finally:
+        await flush()
+
+
+async def _handle_scout(
+    *,
+    question: str,
+    working_dir: str,
+    command_allowlist: Optional[list[str]],
+    model: Optional[str],
+    max_turns: int,
+    ctx: Optional[Context],
+    bound_config: Optional[Config],
+) -> dict:
+    cfg = bound_config if bound_config is not None else CONFIG
+    allow = list(command_allowlist or [])
+    if cfg.read_only and allow:
+        return {
+            "status": "refused",
+            "error": (
+                "command_allowlist is disabled in local_scout when LOCAL_AGENT_READONLY=1 "
+                "(omit command_allowlist or pass [] for pure read-only file scouting)."
+            ),
+        }
+
+    on_progress, flush = _make_progress_hook(ctx)
+
+    def _work() -> dict:
+        chosen = model or cfg.default_model or "auto"
+        try:
+            client = _client(cfg)
+            chosen = select_model(client, model, cfg)
+            return run_execution(
+                client=client,
+                model=chosen,
+                task=question,
+                working_dir=working_dir,
+                command_allowlist=allow,
+                max_turns=max_turns,
+                command_timeout=cfg.command_timeout,
+                read_only=True,
+                on_progress=on_progress,
+            )
+        except Exception as exc:
+            return _error_report(chosen, exc)
+
+    try:
+        return await asyncio.to_thread(_work)
+    finally:
+        await flush()
+
+
+async def _handle_consult(
+    *,
+    prompt: str,
+    context: Optional[str],
+    model: Optional[str],
+    bound_config: Optional[Config],
+) -> dict:
+    cfg = bound_config if bound_config is not None else CONFIG
+
+    def _work() -> dict:
+        chosen = model or cfg.default_model or "auto"
+        try:
+            client = _client(cfg)
+            chosen = select_model(client, model, cfg)
+            messages = []
+            if context:
+                messages.append({"role": "system", "content": context})
+            messages.append({"role": "user", "content": prompt})
+            msg = client.chat(chosen, messages, tools=None)
+            content = msg.get("content", "") or ""
+            return {
+                "model": chosen,
+                "response": _cap_response(content, CONSULT_RESPONSE_MAX_CHARS),
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "model": chosen,
+                "error": f"Ollama connection error: {exc}",
+                "response": "",
+            }
+
+    return await asyncio.to_thread(_work)
+
+
+async def _handle_models(
+    *,
+    action: str,
+    name: Optional[str],
+    ctx: Optional[Context],
+    bound_config: Optional[Config],
+) -> dict:
+    cfg = bound_config if bound_config is not None else CONFIG
+    if action == "list":
+        def _list_work() -> dict:
+            try:
+                client = _client(cfg)
+                return shape_models_list(client, cfg)
+            except Exception as exc:
+                return {"status": "error", "error": f"Ollama connection error: {exc}"}
+
+        return await asyncio.to_thread(_list_work)
+
+    if action == "pull":
+        if cfg.read_only:
+            return {"error": "pull is disabled because LOCAL_AGENT_READONLY=1"}
+        if not name:
+            return {"error": "pull requires a model name"}
+        on_progress, flush = _make_progress_hook(ctx)
+
+        def _pull_work() -> dict:
+            try:
+                client = _client(cfg)
+                return client.pull_model(name, on_progress)
+            except Exception as exc:
+                return {"status": "error", "error": f"Ollama connection error: {exc}"}
+
+        try:
+            return await asyncio.to_thread(_pull_work)
+        finally:
+            await flush()
+
+    return {"error": f"Unknown action: {action!r} (use 'list' or 'pull')"}
+
+
 async def local_execute(
     task: str,
     working_dir: str,
@@ -118,37 +352,21 @@ async def local_execute(
 
     HOW TO CALL SAFELY:
     - Name exact target paths + exemplar file(s) in `task`; after completion inspect `git diff`.
-    - Scope `command_allowlist` tightly (e.g. ['pytest tests/test_x.py*']); NEVER pass '*'.
-      Pass [] for files-only tasks. Leave `model` unset/'auto' for RAM-aware routing.
+    - Scope `command_allowlist` tightly to single commands (e.g. ['pytest tests/test_x.py*']);
+      shell chaining/pipes (`&&`, `;`, `|`) and bare `*` are rejected. Pass [] for files-only.
     - Returns a compact report (status, model, summary, files_changed, commands_run, steps).
     """
-    if CONFIG.read_only:
-        return {
-            "status": "refused",
-            "error": "local_execute is disabled because LOCAL_AGENT_READONLY=1 (use local_scout or local_consult).",
-        }
-
-    client = _client()
-    on_progress = _make_progress_hook(ctx)
-
-    def _work() -> dict:
-        chosen = select_model(client, model, CONFIG)
-        return run_execution(
-            client=client,
-            model=chosen,
-            task=task,
-            working_dir=working_dir,
-            command_allowlist=command_allowlist,
-            max_turns=max_turns,
-            command_timeout=CONFIG.command_timeout,
-            read_only=False,
-            on_progress=on_progress,
-        )
-
-    return await asyncio.to_thread(_work)
+    return await _handle_execute(
+        task=task,
+        working_dir=working_dir,
+        command_allowlist=command_allowlist,
+        model=model,
+        max_turns=max_turns,
+        ctx=ctx,
+        bound_config=None,
+    )
 
 
-@mcp.tool(annotations=_annotations(read_only=True, destructive=False))
 async def local_scout(
     question: str,
     working_dir: str,
@@ -168,30 +386,20 @@ async def local_scout(
     - Reading 1-2 known files directly or running a single quiet grep.
 
     Guarantees zero file writes (edit_file/write_file disabled). Scope `command_allowlist`
-    tightly (e.g. ['pytest -q*', 'pnpm typecheck']) or omit/pass [] for read-only file scouting.
+    to single read-only commands (e.g. ['pytest -q*', 'pnpm typecheck']) or omit/pass [] for
+    pure file scouting (required when LOCAL_AGENT_READONLY=1).
     """
-    client = _client()
-    on_progress = _make_progress_hook(ctx)
-    allow = list(command_allowlist or [])
-
-    def _work() -> dict:
-        chosen = select_model(client, model, CONFIG)
-        return run_execution(
-            client=client,
-            model=chosen,
-            task=question,
-            working_dir=working_dir,
-            command_allowlist=allow,
-            max_turns=max_turns,
-            command_timeout=CONFIG.command_timeout,
-            read_only=True,
-            on_progress=on_progress,
-        )
-
-    return await asyncio.to_thread(_work)
+    return await _handle_scout(
+        question=question,
+        working_dir=working_dir,
+        command_allowlist=command_allowlist,
+        model=model,
+        max_turns=max_turns,
+        ctx=ctx,
+        bound_config=None,
+    )
 
 
-@mcp.tool(annotations=_annotations(read_only=True, destructive=False))
 async def local_consult(
     prompt: str,
     context: Optional[str] = None,
@@ -204,38 +412,103 @@ async def local_consult(
       drafting repetitive text/regex/SQL transformations from inline `context` (<8K tokens).
     DO NOT paste huge files just to avoid editing them yourself.
     """
-    client = _client()
-
-    def _work() -> dict:
-        chosen = select_model(client, model, CONFIG)
-        messages = []
-        if context:
-            messages.append({"role": "system", "content": context})
-        messages.append({"role": "user", "content": prompt})
-        msg = client.chat(chosen, messages, tools=None)
-        return {"model": chosen, "response": msg.get("content", "")}
-
-    return await asyncio.to_thread(_work)
+    return await _handle_consult(
+        prompt=prompt,
+        context=context,
+        model=model,
+        bound_config=None,
+    )
 
 
-@mcp.tool(annotations=_annotations(read_only=False, destructive=False))
 async def local_models(
     action: str = "list",
     name: Optional[str] = None,
     ctx: Optional[Context] = None,
 ) -> dict:
     """Inspect local Ollama models & RAM auto-routing (`action='list'`) or download `name` (`action='pull'`)."""
-    client = _client()
-    if action == "list":
-        return await asyncio.to_thread(shape_models_list, client, CONFIG)
-    if action == "pull":
-        if CONFIG.read_only:
-            return {"error": "pull is disabled because LOCAL_AGENT_READONLY=1"}
-        if not name:
-            return {"error": "pull requires a model name"}
-        on_progress = _make_progress_hook(ctx)
-        return await asyncio.to_thread(client.pull_model, name, on_progress)
-    return {"error": f"Unknown action: {action!r} (use 'list' or 'pull')"}
+    return await _handle_models(
+        action=action,
+        name=name,
+        ctx=ctx,
+        bound_config=None,
+    )
+
+
+def build_mcp_server(config: Optional[Config] = None) -> MCPServer:
+    """Construct an MCPServer instance, omitting `local_execute` when `config.read_only` is True."""
+    srv = MCPServer("local-agent-mcp")
+    effective_cfg = config if config is not None else CONFIG
+    bound = config
+
+    if not effective_cfg.read_only:
+        @srv.tool(name="local_execute", description=local_execute.__doc__, annotations=_annotations(read_only=False, destructive=False))
+        async def _srv_local_execute(
+            task: str,
+            working_dir: str,
+            command_allowlist: list[str],
+            model: Optional[str] = None,
+            max_turns: int = 5,
+            ctx: Optional[Context] = None,
+        ) -> dict:
+            return await _handle_execute(
+                task=task,
+                working_dir=working_dir,
+                command_allowlist=command_allowlist,
+                model=model,
+                max_turns=max_turns,
+                ctx=ctx,
+                bound_config=bound,
+            )
+
+    @srv.tool(name="local_scout", description=local_scout.__doc__, annotations=_annotations(read_only=True, destructive=False))
+    async def _srv_local_scout(
+        question: str,
+        working_dir: str,
+        command_allowlist: Optional[list[str]] = None,
+        model: Optional[str] = None,
+        max_turns: int = 5,
+        ctx: Optional[Context] = None,
+    ) -> dict:
+        return await _handle_scout(
+            question=question,
+            working_dir=working_dir,
+            command_allowlist=command_allowlist,
+            model=model,
+            max_turns=max_turns,
+            ctx=ctx,
+            bound_config=bound,
+        )
+
+    @srv.tool(name="local_consult", description=local_consult.__doc__, annotations=_annotations(read_only=True, destructive=False))
+    async def _srv_local_consult(
+        prompt: str,
+        context: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> dict:
+        return await _handle_consult(
+            prompt=prompt,
+            context=context,
+            model=model,
+            bound_config=bound,
+        )
+
+    @srv.tool(name="local_models", description=local_models.__doc__, annotations=_annotations(read_only=False, destructive=False))
+    async def _srv_local_models(
+        action: str = "list",
+        name: Optional[str] = None,
+        ctx: Optional[Context] = None,
+    ) -> dict:
+        return await _handle_models(
+            action=action,
+            name=name,
+            ctx=ctx,
+            bound_config=bound,
+        )
+
+    return srv
+
+
+mcp = build_mcp_server()
 
 
 def main() -> None:

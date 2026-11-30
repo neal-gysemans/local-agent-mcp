@@ -6,7 +6,7 @@
 
 **Architecture:** A FastMCP stdio server exposes three tools (`local_execute`, `local_consult`, `local_models`). `local_execute` runs a bounded agent loop (≤3 turns) that gives the local model four inner tools (read/list/write files, run allowlisted commands), all confined to a working directory. The server talks to Ollama over HTTP via the `ollama` Python client.
 
-**Tech Stack:** Python 3.14, FastMCP (`mcp` package), `ollama` Python client, `pytest` for tests. Project root is `C:\Users\gysem\vibecoding` (the repo root itself — code, tests, and docs all live here; created already with the spec/plan under `docs/`).
+**Tech Stack:** Python 3.14, FastMCP (`mcp` package), `ollama` Python client, `pytest` for tests. Project root is `<REPO_ROOT>` (the repo root itself — code, tests, and docs all live here; created already with the spec/plan under `docs/`).
 
 **Spec:** `docs/superpowers/specs/2026-06-17-local-agent-mcp-design.md`
 
@@ -15,7 +15,7 @@
 ## File Structure
 
 ```
-vibecoding/                # repo root = C:\Users\gysem\vibecoding
+local-agent-mcp/           # repo root = <REPO_ROOT>
   pyproject.toml
   README.md
   docs/superpowers/         # spec + this plan (already present)
@@ -51,12 +51,12 @@ vibecoding/                # repo root = C:\Users\gysem\vibecoding
 - Create: `src/local_agent_mcp/__init__.py`
 - Create: `.gitignore`
 
-(The repo root `C:\Users\gysem\vibecoding` already exists, with `docs/` inside it.)
+(The repo root `<REPO_ROOT>` already exists, with `docs/` inside it.)
 
 - [ ] **Step 1: Create source/test directories and init git**
 
 ```bash
-cd /c/Users/gysem/vibecoding
+cd <REPO_ROOT>
 mkdir -p src/local_agent_mcp tests
 git init
 ```
@@ -922,7 +922,7 @@ python -m venv .venv
 ## Register with Claude Code
 
 ```bash
-claude mcp add local-agent -s user -- C:/Users/gysem/vibecoding/.venv/Scripts/python.exe -m local_agent_mcp.server
+claude mcp add local-agent -s user -- <REPO_ROOT>/.venv/Scripts/python.exe -m local_agent_mcp.server
 ```
 
 Optional environment overrides: `OLLAMA_HOST`, `DEFAULT_MODEL`, `COMMAND_TIMEOUT`.
@@ -951,7 +951,7 @@ git commit -m "docs: add README and registration instructions"
 - [ ] **Step 1: Register the server**
 
 ```bash
-claude mcp add local-agent -s user -- C:/Users/gysem/vibecoding/.venv/Scripts/python.exe -m local_agent_mcp.server
+claude mcp add local-agent -s user -- <REPO_ROOT>/.venv/Scripts/python.exe -m local_agent_mcp.server
 ```
 
 - [ ] **Step 2: Smoke `local_models list`** — from Claude, call `local_models(action="list")`. Expected: your installed models appear.
@@ -963,7 +963,7 @@ claude mcp add local-agent -s user -- C:/Users/gysem/vibecoding/.venv/Scripts/py
 ```
 local_execute(
   task="Create hello.py that prints 'hello from local agent' and nothing else.",
-  working_dir="C:/Users/gysem/vibecoding/scratch-smoke",
+  working_dir="<REPO_ROOT>/scratch-smoke",
   command_allowlist=["python hello.py"]
 )
 ```
