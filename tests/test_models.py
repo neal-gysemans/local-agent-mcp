@@ -55,7 +55,7 @@ def test_config_defaults_and_env_overrides(monkeypatch):
     monkeypatch.delenv("MIN_HEAVY_RAM_GIB", raising=False)
     monkeypatch.delenv("OLLAMA_TIMEOUT", raising=False)
     cfg = Config.from_env()
-    assert cfg.min_heavy_ram_gib == 21.0
+    assert cfg.min_heavy_ram_gib == 14.5
     assert cfg.ollama_timeout == 180.0
 
     monkeypatch.setenv("MIN_HEAVY_RAM_GIB", "24.5")
@@ -327,6 +327,22 @@ def test_consult_caps_response_and_progress_hook_flushes(monkeypatch):
 
     asyncio.run(_exercise_hook())
     assert seen == [(1.0, "step 1"), (2.0, "step 2")]
+
+    # Regression: instant report_progress completing before flush() must never busy-spin
+    class InstantCtx:
+        async def report_progress(self, progress: float, message: str):
+            seen.append((progress, message))
+
+    async def _exercise_instant_hook():
+        emit, flush = _make_progress_hook(InstantCtx())
+        assert emit is not None
+        emit("fast 1")
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(flush(), timeout=0.5)
+
+    seen.clear()
+    asyncio.run(_exercise_instant_hook())
+    assert seen == [(1.0, "fast 1")]
 
 
 def test_parse_inline_qwen_xml_tool_calls_preserves_indentation():

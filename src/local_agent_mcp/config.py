@@ -22,7 +22,7 @@ class Config:
     light_model: str = "gemma4:12b-mlx"
     num_ctx: int = 32768
     command_timeout: int = 120  # seconds, per run_command
-    min_heavy_ram_gib: float = 21.0
+    min_heavy_ram_gib: float = 14.5
     read_only: bool = False
     ollama_timeout: float = 180.0
 
@@ -36,7 +36,7 @@ class Config:
             light_model=os.environ.get("LIGHT_MODEL", "gemma4:12b-mlx"),
             num_ctx=int(os.environ.get("OLLAMA_NUM_CTX", "32768")),
             command_timeout=int(os.environ.get("COMMAND_TIMEOUT", "120")),
-            min_heavy_ram_gib=float(os.environ.get("MIN_HEAVY_RAM_GIB", "21.0")),
+            min_heavy_ram_gib=float(os.environ.get("MIN_HEAVY_RAM_GIB", "14.5")),
             read_only=_env_bool("LOCAL_AGENT_READONLY", False),
             ollama_timeout=float(os.environ.get("OLLAMA_TIMEOUT", "180")),
         )
@@ -160,10 +160,11 @@ def resolve_model(
             if matched:
                 size_bytes = sizes.get(matched)
                 if size_bytes is not None and effective_gib is not None:
-                    required_gib = max(
-                        config.min_heavy_ram_gib,
-                        (int(size_bytes) / (1024 ** 3)) + 3.5,
-                    )
+                    size_gib = int(size_bytes) / (1024 ** 3)
+                    # MLX models allocate a ~4 GiB workspace buffer above weights; GGUF MoE
+                    # models share Metal unified memory cleanly with ~3 GiB background compression.
+                    margin_gib = 3.5 if "mlx" in matched.lower() else -3.0
+                    required_gib = max(config.min_heavy_ram_gib, size_gib + margin_gib)
                     if effective_gib < required_gib:
                         continue
                 return matched

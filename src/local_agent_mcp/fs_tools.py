@@ -1,4 +1,5 @@
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -69,7 +70,7 @@ def read_file(
     path: str,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
-    max_chars: int = 60_000,
+    max_chars: int = 16_000,
 ) -> dict:
     try:
         base = normalize_working_dir(working_dir)
@@ -143,7 +144,109 @@ def read_file(
     out: dict = {"ok": True, "content": truncate_middle(raw, max_chars)}
     if truncated:
         out["truncated"] = True
+        out["total_lines"] = raw.count("\n") + (1 if raw and not raw.endswith("\n") else 0)
+        out["hint"] = "Pass start_line and end_line (or use search_files first) to read targeted sections."
     return out
+
+
+def search_files(
+    working_dir: str,
+    query: str,
+    subdir: str = ".",
+    max_hits: int = 60,
+    regex: bool = False,
+) -> dict:
+    """Fast line-numbered text/regex search across project files within `working_dir`."""
+    if not query or not str(query).strip():
+        return {"ok": False, "error": "query must not be empty"}
+
+    try:
+        root = normalize_working_dir(working_dir)
+        base = resolve_within(root, subdir)
+    except PathEscapeError as e:
+        return {"ok": False, "error": str(e)}
+
+    sub_rel = os.path.relpath(base, root).replace(os.sep, "/")
+    if is_protected_secret_path(subdir) or is_protected_secret_path(sub_rel):
+        return {"ok": False, "error": f"Access to protected secret path is denied: {subdir}"}
+
+    if os.path.isfile(base):
+        candidate_files = [base]
+    elif os.path.isdir(base):
+        candidate_files = []
+        try:
+            for dirpath, dirnames, filenames in os.walk(base):
+                kept_dirs: list[str] = []
+                for d in dirnames:
+                    if d in IGNORED_DIRS:
+                        continue
+                    d_full = os.path.join(dirpath, d)
+                    d_rel = os.path.relpath(d_full, root).replace(os.sep, "/")
+                    if is_protected_secret_path(d_rel):
+                        continue
+                    if not _stays_within(root, os.path.realpath(d_full)):
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = sorted(kept_dirs)
+                for name in sorted(filenames):
+                    if name in IGNORED_FILES:
+                        continue
+                    f_full = os.path.join(dirpath, name)
+                    rel = os.path.relpath(f_full, root).replace(os.sep, "/")
+                    if is_protected_secret_path(rel):
+                        continue
+                    f_real = os.path.realpath(f_full)
+                    if not _stays_within(root, f_real):
+                        continue
+                    if is_protected_secret_path(os.path.relpath(f_real, root).replace(os.sep, "/")):
+                        continue
+                    candidate_files.append(f_full)
+        except OSError as e:
+            return {"ok": False, "error": f"Cannot search {subdir}: {e}"}
+    else:
+        return {"ok": False, "error": f"Path not found: {subdir}"}
+
+    pattern_obj: Optional[re.Pattern[str]] = None
+    needle_lower = str(query).lower()
+    if regex:
+        try:
+            pattern_obj = re.compile(str(query), re.IGNORECASE)
+        except re.error as e:
+            return {"ok": False, "error": f"Invalid regex {query!r}: {e}"}
+
+    cap = max(1, min(int(max_hits), 200))
+    matches: list[str] = []
+    total_matches = 0
+
+    for f_full in candidate_files:
+        try:
+            st = os.stat(f_full)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FULL_READ_BYTES:
+                continue
+            with open(f_full, "rb") as bf:
+                sample = bf.read(4096)
+            if b"\x00" in sample:
+                continue
+            rel = os.path.relpath(f_full, root).replace(os.sep, "/")
+            with open(f_full, "r", encoding="utf-8", errors="replace") as tf:
+                for line_no, line in enumerate(tf, start=1):
+                    hit = (
+                        bool(pattern_obj.search(line))
+                        if pattern_obj is not None
+                        else (needle_lower in line.lower())
+                    )
+                    if hit:
+                        total_matches += 1
+                        if len(matches) < cap:
+                            snippet = truncate_middle(line.rstrip("\r\n").strip(), 180)
+                            matches.append(f"{rel}:{line_no}: {snippet}")
+        except OSError:
+            continue
+
+    out_res: dict = {"ok": True, "matches": matches, "total_matches": total_matches}
+    if total_matches > cap:
+        out_res["truncated"] = True
+    return out_res
 
 
 def list_files(working_dir: str, subdir: str = ".", max_files: int = 500) -> dict:

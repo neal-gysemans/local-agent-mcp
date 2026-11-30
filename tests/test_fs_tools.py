@@ -8,6 +8,7 @@ from local_agent_mcp.fs_tools import (
     list_files,
     read_file,
     run_command,
+    search_files,
     truncate_middle,
     write_file,
 )
@@ -309,3 +310,27 @@ def test_run_command_timeout_kills_entire_process_group(tmp_path):
     child_pid = int(pid_file.read_text().strip())
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
+
+
+def test_search_files_finds_lines_skips_secrets_and_binaries(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALLOW_DOTENV_ACCESS", raising=False)
+    wd = str(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "services.yaml").write_text(
+        "tiers:\n  - id: tier-compact\n    title: Compacte website van 1–3 pagina’s\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("SECRET=Compacte website\n", encoding="utf-8")
+    (tmp_path / "image.png").write_bytes(b"\x89PNG\x00\x00Compacte website")
+
+    res = search_files(wd, "Compacte website")
+    assert res["ok"] is True
+    assert res["total_matches"] == 1
+    assert res["matches"][0].startswith("src/services.yaml:3:")
+
+    rx = search_files(wd, r"tier-(compact|complete)", regex=True)
+    assert rx["ok"] is True
+    assert rx["total_matches"] == 1
+
+    bad_rx = search_files(wd, "[unclosed", regex=True)
+    assert bad_rx["ok"] is False
