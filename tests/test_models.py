@@ -226,7 +226,8 @@ def test_mcp_exposes_expected_tools_and_readonly_omits_execute():
     tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
     assert {"local_execute", "local_scout", "local_consult", "local_models"} <= set(tools)
     for tool in tools.values():
-        assert "ctx" not in tool.input_schema.get("properties", {})
+        schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", {})
+        assert "ctx" not in schema.get("properties", {})
 
     ro_srv = build_mcp_server(_cfg(read_only=True))
     ro_tools = {t.name: t for t in asyncio.run(ro_srv.list_tools())}

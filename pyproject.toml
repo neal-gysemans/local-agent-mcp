@@ -9,7 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "ty>=1.0"]
 
 [project.scripts]
 local-agent-mcp = "local_agent_mcp.server:main"

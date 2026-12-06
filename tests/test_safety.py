@@ -94,6 +94,11 @@ def test_resolve_within_rejects_nul_and_escaping_symlink(tmp_path):
         "id_rsa.pub",
         ".ssh/id_ed25519",
         ".ssh/id_ed25519.pub",
+        ".ssh/id_ed25519_sk",
+        ".ssh/id_ecdsa",
+        ".ssh/id_dsa",
+        "keys/backup.agekey",
+        "age-secret-key.txt",
     ],
 )
 def test_is_protected_secret_path_blocks_sensitive_files(rel_path, monkeypatch):
