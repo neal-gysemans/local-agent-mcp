@@ -2,7 +2,7 @@ import asyncio
 from typing import Awaitable, Callable, Optional
 
 try:
-    from mcp.server.mcpserver import Context, MCPServer
+    from mcp.server.mcpserver import Context, MCPServer  # ty: ignore[import-not-found]
     from mcp.types import ToolAnnotations
 except ImportError:  # pragma: no cover - mcp 1.x fallback
     from mcp.server.fastmcp import Context, FastMCP as MCPServer
