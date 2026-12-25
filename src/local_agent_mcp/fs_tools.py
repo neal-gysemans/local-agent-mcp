@@ -1,4 +1,5 @@
 from collections import deque
+import math
 import os
 import re
 import signal
@@ -538,7 +539,12 @@ def run_command(
     *,
     read_only: bool = False,
 ) -> dict:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
         return {"ok": False, "error": f"Invalid command timeout: {timeout!r}"}
 
     try:

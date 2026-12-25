@@ -228,8 +228,8 @@ def _validate_read_only_git_branch(sub_args: list[str]) -> None:
         "--create-reflog",
     }
     denied_short_chars = frozenset("dDmMcCufFt")
-    value_opts = {"--contains", "--no-contains", "--points-at", "--sort", "--format"}
-    opt_value_opts = {"--merged", "--no-merged"}
+    value_opts = {"--sort", "--format"}
+    opt_value_opts = {"--merged", "--no-merged", "--contains", "--no-contains", "--points-at"}
 
     list_mode = False
     positional: list[str] = []
@@ -290,9 +290,9 @@ def _validate_read_only_git_tag(sub_args: list[str]) -> None:
         "--edit",
         "--no-sign",
     }
-    denied_short_chars = frozenset("dfasumF")
-    value_opts = {"--contains", "--no-contains", "--points-at", "--sort", "--format"}
-    opt_value_opts = {"--merged", "--no-merged"}
+    denied_short_chars = frozenset("dfasumeF")
+    value_opts = {"--sort", "--format"}
+    opt_value_opts = {"--merged", "--no-merged", "--contains", "--no-contains", "--points-at"}
 
     inspect_mode = False
     positional: list[str] = []

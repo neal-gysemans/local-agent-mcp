@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import threading
 from typing import Any, Awaitable, Callable, Optional
 
 try:
@@ -21,6 +22,7 @@ _MAX_CLIENT_CACHE = 16
 
 CONFIG = Config.from_env()
 _CLIENT_CACHE: dict[tuple[str, int, float], OllamaClient] = {}
+_CLIENT_CACHE_LOCK = threading.Lock()
 
 
 def _annotations(*, read_only: bool, destructive: bool = False):
@@ -40,17 +42,18 @@ def _normalize_model_arg(requested: Optional[str], cfg: Config) -> str:
 def _client(config: Optional[Config] = None) -> OllamaClient:
     cfg = config if config is not None else CONFIG
     key = (cfg.ollama_host, cfg.num_ctx, cfg.ollama_timeout)
-    cached = _CLIENT_CACHE.get(key)
-    if cached is None:
-        if len(_CLIENT_CACHE) >= _MAX_CLIENT_CACHE:
-            _CLIENT_CACHE.pop(next(iter(_CLIENT_CACHE)))
-        cached = OllamaClient(
-            cfg.ollama_host,
-            num_ctx=cfg.num_ctx,
-            timeout=cfg.ollama_timeout,
-        )
-        _CLIENT_CACHE[key] = cached
-    return cached
+    with _CLIENT_CACHE_LOCK:
+        cached = _CLIENT_CACHE.get(key)
+        if cached is None:
+            if len(_CLIENT_CACHE) >= _MAX_CLIENT_CACHE:
+                _CLIENT_CACHE.pop(next(iter(_CLIENT_CACHE)), None)
+            cached = OllamaClient(
+                cfg.ollama_host,
+                num_ctx=cfg.num_ctx,
+                timeout=cfg.ollama_timeout,
+            )
+            _CLIENT_CACHE[key] = cached
+        return cached
 
 
 def _installed_sizes(models: list[dict]) -> dict[str, int]:

@@ -1,6 +1,7 @@
 import os
 import signal
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -361,14 +362,18 @@ def test_run_command_timeout_kills_entire_process_group(tmp_path):
         encoding="utf-8",
     )
     try:
+        t0 = time.monotonic()
         res_detached = run_command(
             str(tmp_path),
             f'"{py}" detacher.py',
             allowlist=[f'"{py}"*'],
             timeout=1,
         )
+        elapsed = time.monotonic() - t0
         assert res_detached["ok"] is False
         assert "timed out" in res_detached["error"].lower()
+        assert detached_pid_file.exists()
+        assert elapsed < 8.0
     finally:
         if detached_pid_file.exists():
             try:
@@ -376,7 +381,17 @@ def test_run_command_timeout_kills_entire_process_group(tmp_path):
             except (ProcessLookupError, ValueError):
                 pass
 
-    assert run_command(str(tmp_path), f'"{py}" --version', allowlist=[f'"{py}"*'], timeout=0)["ok"] is False
+    bad_timeouts: tuple[Any, ...] = (0, float("nan"), float("inf"))
+    for bad_timeout in bad_timeouts:
+        assert (
+            run_command(
+                str(tmp_path),
+                f'"{py}" --version',
+                allowlist=[f'"{py}"*'],
+                timeout=bad_timeout,
+            )["ok"]
+            is False
+        )
 
 
 def test_search_files_finds_lines_skips_secrets_and_binaries(tmp_path, monkeypatch):

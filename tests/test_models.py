@@ -251,7 +251,8 @@ def test_mcp_exposes_expected_tools_and_readonly_omits_execute():
     assert "local_execute" not in ro_tools
     assert set(ro_tools) == {"local_scout", "local_consult", "local_models"}
     ann = getattr(ro_tools["local_models"], "annotations", None)
-    if ann is not None:
+    if server.ToolAnnotations is not None:
+        assert ann is not None
         assert ann.read_only_hint is True
 
 
