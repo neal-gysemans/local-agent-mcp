@@ -15,7 +15,7 @@ _PARAM_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _INT_PARAMS = frozenset({"start_line", "end_line"})
-_BOOL_PARAMS = frozenset({"replace_all"})
+_BOOL_PARAMS = frozenset({"replace_all", "regex"})
 
 
 def _normalize_arguments(raw_args: Any) -> dict:
@@ -164,8 +164,12 @@ class OllamaClient:
             else:
                 raise
 
-        msg = resp["message"]
-        raw_calls = msg.get("tool_calls") or []
+        msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
+        if msg is None:
+            msg = {}
+        raw_calls = (
+            msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
+        ) or []
         norm_calls = []
         for tc in raw_calls:
             fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
@@ -180,7 +184,10 @@ class OllamaClient:
                 }
             })
 
-        content = msg.get("content", "") or ""
+        raw_content = (
+            msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+        )
+        content = raw_content or ""
         if not norm_calls and tools:
             allowed = {
                 t["function"]["name"]
@@ -194,8 +201,13 @@ class OllamaClient:
                 allowed_tools=allowed if allowed else None,
             )
 
+        raw_role = (
+            msg.get("role", "assistant")
+            if isinstance(msg, dict)
+            else getattr(msg, "role", "assistant")
+        )
         return {
-            "role": msg.get("role", "assistant"),
+            "role": raw_role or "assistant",
             "content": content,
             "tool_calls": norm_calls,
         }

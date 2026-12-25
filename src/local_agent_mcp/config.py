@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import subprocess
@@ -11,6 +12,44 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if not val:
         return default
     return val in {"1", "true", "yes", "on"}
+
+
+def _env_str(name: str, default: str) -> str:
+    val = os.environ.get(name, "").strip()
+    return val if val else default
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if val > 0 else default
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) and val > 0 else default
+
+
+def _env_nonneg_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) and val >= 0 else default
 
 
 @dataclass(frozen=True)
@@ -29,16 +68,16 @@ class Config:
     @classmethod
     def from_env(cls) -> "Config":
         return cls(
-            ollama_host=os.environ.get("OLLAMA_HOST", "http://localhost:11434"),
-            default_model=os.environ.get("DEFAULT_MODEL", "auto"),
-            primary_model=os.environ.get("PRIMARY_MODEL", "qwen3-coder:30b"),
-            fallback_model=os.environ.get("FALLBACK_MODEL", "qwen3.8:27b-mlx"),
-            light_model=os.environ.get("LIGHT_MODEL", "gemma4:12b-mlx"),
-            num_ctx=int(os.environ.get("OLLAMA_NUM_CTX", "32768")),
-            command_timeout=int(os.environ.get("COMMAND_TIMEOUT", "120")),
-            min_heavy_ram_gib=float(os.environ.get("MIN_HEAVY_RAM_GIB", "14.5")),
+            ollama_host=_env_str("OLLAMA_HOST", "http://localhost:11434"),
+            default_model=_env_str("DEFAULT_MODEL", "auto"),
+            primary_model=_env_str("PRIMARY_MODEL", "qwen3-coder:30b"),
+            fallback_model=_env_str("FALLBACK_MODEL", "qwen3.8:27b-mlx"),
+            light_model=_env_str("LIGHT_MODEL", "gemma4:12b-mlx"),
+            num_ctx=_env_positive_int("OLLAMA_NUM_CTX", 32768),
+            command_timeout=_env_positive_int("COMMAND_TIMEOUT", 120),
+            min_heavy_ram_gib=_env_nonneg_float("MIN_HEAVY_RAM_GIB", 14.5),
             read_only=_env_bool("LOCAL_AGENT_READONLY", False),
-            ollama_timeout=float(os.environ.get("OLLAMA_TIMEOUT", "180")),
+            ollama_timeout=_env_positive_float("OLLAMA_TIMEOUT", 180.0),
         )
 
 
@@ -113,12 +152,12 @@ def resolve_model(
     footprint against effective RAM when sizes are known, and prefers keeping an
     already-warm heavy coding model resident.
     """
-    req = (requested or config.default_model or "auto").strip()
+    req = (requested or "").strip() or (config.default_model or "").strip() or "auto"
     if req.lower() != "auto":
         return req
 
     installed_list = list(dict.fromkeys(m for m in installed if m))
-    running_list = list(running)
+    running_list = [r for r in running if isinstance(r, dict)]
     running_names = [r.get("name", "") for r in running_list if r.get("name")]
     sizes = installed_sizes or {}
 
@@ -140,8 +179,15 @@ def resolve_model(
             return warm
 
     # 2. Compute effective Ollama memory budget (reclaimable OS pages + single reclaimed warm slot).
+    def _slot_bytes(entry: dict) -> int:
+        raw = entry.get("size_vram") or entry.get("size") or 0
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+
     loaded_bytes = max(
-        (int(r.get("size_vram") or r.get("size") or 0) for r in running_list),
+        (_slot_bytes(r) for r in running_list),
         default=0,
     )
     effective_gib: Optional[float] = (

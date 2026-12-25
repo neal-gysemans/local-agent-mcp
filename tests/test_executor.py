@@ -1,4 +1,5 @@
 import sys
+from typing import Any
 
 from local_agent_mcp import fs_tools
 from local_agent_mcp.executor import run_execution
@@ -58,6 +59,7 @@ def test_writes_and_edits_file_with_compact_report(tmp_path):
     )
     assert report["status"] == "completed"
     assert report["model"] == "qwen3-coder:30b"
+    assert client.first_messages is not None
     assert [m["role"] for m in client.first_messages] == ["system", "user"]
     assert client.first_messages[1]["content"] == "write and edit a.txt"
     assert report["files_changed"] == ["a.txt"]
@@ -452,3 +454,50 @@ def test_progress_events_emitted(tmp_path):
         on_progress=lambda msg: events.append(msg),
     )
     assert any("write_file" in e for e in events)
+
+
+def test_string_booleans_null_args_and_missing_required_write_fields(tmp_path):
+    target = tmp_path / "code.py"
+    target.write_text("val = call(a[0])\nval = call(a[0])\n", encoding="utf-8")
+
+    client = FakeClient([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                # Hallucinated arg names ('text' / 'replacement') must NOT wipe or delete file content
+                _tool_call("write_file", {"path": "code.py", "text": "wrong key"}),
+                _tool_call("edit_file", {"path": "code.py", "old_text": "val = call(a[0])", "replacement": "wrong key"}),
+                # String "false" for replace_all must NOT coerce to True (so duplicate match errors)
+                _tool_call("edit_file", {
+                    "path": "code.py",
+                    "old_text": "val = call(a[0])",
+                    "new_text": "val = call(a[1])",
+                    "replace_all": "false",
+                }),
+                # String "false" for regex + subdir=None must search literally (unbalanced '[' in regex)
+                _tool_call("search_files", {"query": "call(a[0", "subdir": None, "regex": "false"}),
+                # String "true" for replace_all replaces both occurrences cleanly
+                _tool_call("edit_file", {
+                    "path": "code.py",
+                    "old_text": "val = call(a[0])",
+                    "new_text": "val = call(a[1])",
+                    "replace_all": "true",
+                }),
+            ],
+        },
+        {"role": "assistant", "content": "Updated both lines.", "tool_calls": []},
+    ])
+    none_turns: Any = None
+    report = run_execution(
+        client=client,
+        model="m",
+        task="update code.py",
+        working_dir=str(tmp_path),
+        command_allowlist=[],
+        max_turns=none_turns,
+        command_timeout=30,
+    )
+    assert report["status"] == "completed"
+    assert [s["ok"] for s in report["steps"]] == [False, False, False, True, True]
+    assert target.read_text(encoding="utf-8") == "val = call(a[1])\nval = call(a[1])\n"

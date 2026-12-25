@@ -1,10 +1,12 @@
 import asyncio
 import subprocess
 import sys
+from typing import Any
 
 import ollama
 import pytest
 
+from local_agent_mcp import server
 from local_agent_mcp.config import (
     Config,
     _match_tag,
@@ -12,29 +14,29 @@ from local_agent_mcp.config import (
     resolve_model,
 )
 from local_agent_mcp.ollama_client import OllamaClient, parse_inline_tool_calls
-from local_agent_mcp import server
 from local_agent_mcp.server import (
     _client,
     _make_progress_hook,
     build_mcp_server,
     mcp,
+    select_model,
     shape_models_list,
 )
 
 
-def _cfg(**overrides) -> Config:
-    base = dict(
-        ollama_host="http://localhost:11434",
-        default_model="auto",
-        primary_model="qwen3-coder:30b",
-        fallback_model="qwen3.8:27b-mlx",
-        light_model="gemma4:12b-mlx",
-        num_ctx=32768,
-        command_timeout=120,
-        min_heavy_ram_gib=21.0,
-        read_only=False,
-        ollama_timeout=180.0,
-    )
+def _cfg(**overrides: Any) -> Config:
+    base: dict[str, Any] = {
+        "ollama_host": "http://localhost:11434",
+        "default_model": "auto",
+        "primary_model": "qwen3-coder:30b",
+        "fallback_model": "qwen3.8:27b-mlx",
+        "light_model": "gemma4:12b-mlx",
+        "num_ctx": 32768,
+        "command_timeout": 120,
+        "min_heavy_ram_gib": 21.0,
+        "read_only": False,
+        "ollama_timeout": 180.0,
+    }
     base.update(overrides)
     return Config(**base)
 
@@ -63,6 +65,21 @@ def test_config_defaults_and_env_overrides(monkeypatch):
     cfg2 = Config.from_env()
     assert cfg2.min_heavy_ram_gib == 24.5
     assert cfg2.ollama_timeout == 90.0
+
+    # Empty, whitespace, invalid, non-positive, or non-finite env overrides fall back safely
+    monkeypatch.setenv("OLLAMA_HOST", "   ")
+    monkeypatch.setenv("DEFAULT_MODEL", "")
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "")
+    monkeypatch.setenv("COMMAND_TIMEOUT", "-10")
+    monkeypatch.setenv("MIN_HEAVY_RAM_GIB", "nan")
+    monkeypatch.setenv("OLLAMA_TIMEOUT", "inf")
+    cfg3 = Config.from_env()
+    assert cfg3.ollama_host == "http://localhost:11434"
+    assert cfg3.default_model == "auto"
+    assert cfg3.num_ctx == 32768
+    assert cfg3.command_timeout == 120
+    assert cfg3.min_heavy_ram_gib == 14.5
+    assert cfg3.ollama_timeout == 180.0
 
 
 def test_estimate_reclaimable_ram_gib_uses_file_backed_without_purgeable_double_count(monkeypatch):
@@ -233,6 +250,10 @@ def test_mcp_exposes_expected_tools_and_readonly_omits_execute():
     ro_tools = {t.name: t for t in asyncio.run(ro_srv.list_tools())}
     assert "local_execute" not in ro_tools
     assert set(ro_tools) == {"local_scout", "local_consult", "local_models"}
+    ann = getattr(ro_tools["local_models"], "annotations", None)
+    if server.ToolAnnotations is not None:
+        assert ann is not None
+        assert ann.read_only_hint is True
 
 
 def test_readonly_scout_refuses_non_empty_command_allowlist(monkeypatch, tmp_path):
@@ -409,3 +430,37 @@ def test_parse_inline_tool_calls_masks_code_respects_allowlist_and_nested_param(
     assert args["old_text"] == 'tag = "old"\n'
     # Multiline param strips exactly one leading & one trailing newline, preserving nested </parameter> and trailing \n
     assert args["new_text"] == "if ch == '`':\n    closing = \"</parameter>\"\n"
+
+    # 4. XML search_files coerces `<parameter=regex>false</parameter>` to boolean False
+    _, search_calls = parse_inline_tool_calls(
+        "<function=search_files>\n"
+        "<parameter=query>foo(bar)</parameter>\n"
+        "<parameter=regex>false</parameter>\n"
+        "</function>",
+        allowed_tools={"search_files"},
+    )
+    assert len(search_calls) == 1
+    assert search_calls[0]["function"]["arguments"]["regex"] is False
+
+
+def test_blank_model_fallbacks_and_local_models_validation(monkeypatch):
+    installed = ["qwen3-coder:30b", "gemma4:12b-mlx"]
+    assert resolve_model("   ", _cfg(), installed=installed, reclaimable_gib=25.0) == "qwen3-coder:30b"
+
+    monkeypatch.setattr("local_agent_mcp.server.estimate_reclaimable_ram_gib", lambda: 25.0)
+    assert select_model(FakeClient(), "   ", _cfg()) == "qwen3-coder:30b"
+
+    monkeypatch.setattr(server, "_client", lambda cfg=None: FakeClient())
+    monkeypatch.setattr(server, "CONFIG", _cfg(read_only=False))
+    listed = asyncio.run(server.local_models(action=" LIST "))
+    assert listed["models"][0]["name"] == "qwen3-coder:30b"
+
+    blank_pull = asyncio.run(server.local_models(action="pull", name="   "))
+    assert blank_pull["status"] == "error"
+
+    unknown_act = asyncio.run(server.local_models(action="delete"))
+    assert unknown_act["status"] == "error"
+
+    monkeypatch.setattr(server, "CONFIG", _cfg(read_only=True))
+    ro_pull = asyncio.run(server.local_models(action="pull", name="gemma4:12b-mlx"))
+    assert ro_pull["status"] == "refused"
