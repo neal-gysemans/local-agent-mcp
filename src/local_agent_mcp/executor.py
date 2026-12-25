@@ -1,6 +1,5 @@
 import json
-import os
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from . import fs_tools, safety
 
@@ -167,6 +166,23 @@ def _system_prompt(allowlist: list[str], max_turns: int, read_only: bool) -> str
     )
 
 
+def _coerce_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in {"true", "1", "yes", "on"}:
+            return True
+        if s in {"false", "0", "no", "off", ""}:
+            return False
+        raise ValueError(f"Invalid boolean value: {val!r}")
+    raise TypeError(f"Expected boolean, got {type(val).__name__}")
+
+
 def _dispatch(
     name: str,
     args: dict,
@@ -179,39 +195,55 @@ def _dispatch(
         if read_only and name in {"write_file", "edit_file"}:
             return {"ok": False, "error": f"Tool {name!r} is disabled in read-only mode"}
         if name == "read_file":
+            if args.get("path") is None:
+                return {"ok": False, "error": "path is required"}
             return fs_tools.read_file(
                 working_dir,
-                args.get("path", ""),
+                args["path"],
                 start_line=args.get("start_line"),
                 end_line=args.get("end_line"),
             )
         if name == "list_files":
-            return fs_tools.list_files(working_dir, args.get("subdir", "."))
+            subdir = args.get("subdir")
+            return fs_tools.list_files(working_dir, "." if subdir is None else subdir)
         if name == "search_files":
+            subdir = args.get("subdir")
+            query = args.get("query")
             return fs_tools.search_files(
                 working_dir,
-                args.get("query", ""),
-                subdir=args.get("subdir", "."),
-                regex=bool(args.get("regex", False)),
+                "" if query is None else query,
+                subdir="." if subdir is None else subdir,
+                regex=_coerce_bool(args.get("regex"), False),
             )
         if name == "edit_file":
+            if args.get("path") is None:
+                return {"ok": False, "error": "path is required"}
+            if "old_text" not in args or args["old_text"] is None:
+                return {"ok": False, "error": "old_text is required"}
+            if "new_text" not in args or args["new_text"] is None:
+                return {"ok": False, "error": "new_text is required"}
             return fs_tools.edit_file(
                 working_dir,
-                args.get("path", ""),
-                args.get("old_text", ""),
-                args.get("new_text", ""),
-                bool(args.get("replace_all", False)),
+                args["path"],
+                args["old_text"],
+                args["new_text"],
+                _coerce_bool(args.get("replace_all"), False),
             )
         if name == "write_file":
+            if args.get("path") is None:
+                return {"ok": False, "error": "path is required"}
+            if "content" not in args or args["content"] is None:
+                return {"ok": False, "error": "content is required"}
             return fs_tools.write_file(
                 working_dir,
-                args.get("path", ""),
-                args.get("content", ""),
+                args["path"],
+                args["content"],
             )
         if name == "run_command":
+            cmd = args.get("command")
             return fs_tools.run_command(
                 working_dir,
-                args.get("command", ""),
+                "" if cmd is None else cmd,
                 allowlist,
                 timeout,
                 read_only=read_only,
@@ -258,18 +290,26 @@ def run_execution(
     except safety.PathEscapeError as exc:
         return _finalize("error", f"Invalid working_dir: {exc}", 0)
 
+    allowlist = list(command_allowlist or [])
     cap = SCOUT_TURN_CAP if read_only else HARD_TURN_CAP
-    turns = max(1, min(max_turns, cap))
-    tools = _build_tools(read_only=read_only, has_commands=bool(command_allowlist))
+    if max_turns is None or isinstance(max_turns, bool):
+        parsed_turns = 5
+    else:
+        try:
+            parsed_turns = int(max_turns)
+        except (TypeError, ValueError):
+            parsed_turns = 5
+    turns = max(1, min(parsed_turns, cap))
+    tools = _build_tools(read_only=read_only, has_commands=bool(allowlist))
 
     def progress(msg: str) -> None:
         if on_progress:
             on_progress(msg)
 
-    messages = [
+    messages: list[dict[str, Any]] = [
         {
             "role": "system",
-            "content": _system_prompt(command_allowlist, turns, read_only),
+            "content": _system_prompt(allowlist, turns, read_only),
         },
         {
             "role": "user",
@@ -290,11 +330,13 @@ def run_execution(
             return _finalize("error", f"Ollama connection error on turn {turn}: {exc}", turn)
 
         tool_calls = msg.get("tool_calls") or []
-        messages.append({
+        assistant_entry: dict[str, Any] = {
             "role": "assistant",
             "content": msg.get("content", ""),
-            "tool_calls": tool_calls,
-        })
+        }
+        if tool_calls:
+            assistant_entry["tool_calls"] = tool_calls
+        messages.append(assistant_entry)
 
         if not tool_calls:
             is_last_turn = turn == turns
@@ -336,15 +378,17 @@ def run_execution(
             return _finalize(status, summary, turn)
 
         for call in tool_calls:
-            fn = call["function"]
-            name = fn["name"]
+            fn = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(fn, dict) or not fn.get("name"):
+                continue
+            name = str(fn["name"])
             raw_args = fn.get("arguments")
             args = raw_args if isinstance(raw_args, dict) else {}
             result = _dispatch(
                 name,
                 args,
                 normalized_wd,
-                command_allowlist,
+                allowlist,
                 command_timeout,
                 read_only,
             )
