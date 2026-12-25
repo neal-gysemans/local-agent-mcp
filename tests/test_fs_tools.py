@@ -1,5 +1,7 @@
 import os
+import signal
 import sys
+from typing import Any
 
 import pytest
 
@@ -62,10 +64,11 @@ def test_read_file_rejects_directory_fifo_and_invalid_line_numbers(tmp_path):
         fifo_res = read_file(wd, "pipe.fifo")
         assert fifo_res["ok"] is False
 
-    for bad_line in ("abc", [], True):
-        bad_start = read_file(wd, "a.txt", start_line=bad_line)  # type: ignore[arg-type]
+    bad_lines: tuple[Any, ...] = ("abc", [], True)
+    for bad_line in bad_lines:
+        bad_start = read_file(wd, "a.txt", start_line=bad_line)
         assert bad_start["ok"] is False
-        bad_end = read_file(wd, "a.txt", end_line=bad_line)  # type: ignore[arg-type]
+        bad_end = read_file(wd, "a.txt", end_line=bad_line)
         assert bad_end["ok"] is False
 
 
@@ -92,6 +95,14 @@ def test_read_file_caps_over_2mib_full_read_but_streams_line_range(tmp_path):
     assert "log-entry-000012-" in ranged_res["content"]
     assert "log-entry-000013-" not in ranged_res["content"]
 
+    # Unbounded end_line over >2 MiB file streams with bounded middle truncation
+    stream_all = read_file(wd, "huge.log", start_line=1, max_chars=500)
+    assert stream_all["ok"] is True
+    assert stream_all["truncated"] is True
+    assert stream_all["total_lines"] == 22_499
+    expected = truncate_middle(big_file.read_text(encoding="utf-8"), 500)
+    assert stream_all["content"] == expected
+
 
 def test_write_outside_is_refused(tmp_path):
     res = write_file(str(tmp_path), "../escape.txt", "x")
@@ -106,6 +117,29 @@ def test_write_file_rejects_directory_target_and_oserror(tmp_path):
     assert write_file(wd, "sub", "x")["ok"] is False
     (tmp_path / "blocker.txt").write_text("file")
     assert write_file(wd, "blocker.txt/nested.txt", "x")["ok"] is False
+
+    # Non-string content must NOT truncate an existing file to 0 bytes
+    existing = tmp_path / "keep.json"
+    existing.write_text('{"intact": true}\n', encoding="utf-8")
+    bad_type_val: Any = {"not": "a string"}
+    bad_write = write_file(wd, "keep.json", bad_type_val)
+    assert bad_write["ok"] is False
+    assert existing.read_text(encoding="utf-8") == '{"intact": true}\n'
+
+    # Non-string edit_file inputs fail cleanly without corrupting file
+    bad_edit = edit_file(wd, "keep.json", bad_type_val, "replacement")
+    assert bad_edit["ok"] is False
+    bad_edit2 = edit_file(wd, "keep.json", "intact", bad_type_val)
+    assert bad_edit2["ok"] is False
+    assert existing.read_text(encoding="utf-8") == '{"intact": true}\n'
+
+    # Existing FIFO must be rejected immediately without blocking in open()
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "out.fifo"
+        os.mkfifo(fifo)
+        fifo_write = write_file(wd, "out.fifo", "hello")
+        assert fifo_write["ok"] is False
+        assert "non-regular" in fifo_write["error"].lower()
 
 
 def test_secret_files_blocked_across_all_fs_tools_while_example_allowed(tmp_path, monkeypatch):
@@ -218,6 +252,11 @@ def test_list_files_returns_relative_paths_and_prunes_noise_and_escaping_symlink
     names = set(list_files(str(root), ".")["files"])
     assert names == {"x.txt", "sub/y.txt", "internal_link.txt"}
 
+    zero_cap = list_files(str(root), ".", max_files=-1)
+    assert zero_cap["ok"] is True
+    assert zero_cap["files"] == []
+    assert zero_cap["truncated"] is True
+
 
 def test_run_command_allowed_without_shell_expansion(tmp_path):
     py = sys.executable
@@ -310,6 +349,34 @@ def test_run_command_timeout_kills_entire_process_group(tmp_path):
     child_pid = int(pid_file.read_text().strip())
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
+
+    # Detached grandchild (start_new_session=True) holding inherited pipe open must not hang timeout cleanup
+    detached_pid_file = tmp_path / "detached.pid"
+    detach_script = tmp_path / "detacher.py"
+    detach_script.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], start_new_session=True)\n"
+        f"pathlib.Path({detached_pid_file.name!r}).write_text(str(gc.pid))\n"
+        "time.sleep(15)\n",
+        encoding="utf-8",
+    )
+    try:
+        res_detached = run_command(
+            str(tmp_path),
+            f'"{py}" detacher.py',
+            allowlist=[f'"{py}"*'],
+            timeout=1,
+        )
+        assert res_detached["ok"] is False
+        assert "timed out" in res_detached["error"].lower()
+    finally:
+        if detached_pid_file.exists():
+            try:
+                os.kill(int(detached_pid_file.read_text().strip()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+    assert run_command(str(tmp_path), f'"{py}" --version', allowlist=[f'"{py}"*'], timeout=0)["ok"] is False
 
 
 def test_search_files_finds_lines_skips_secrets_and_binaries(tmp_path, monkeypatch):

@@ -25,6 +25,7 @@ _SECRET_SUFFIXES = (
     ".p8",
     ".key",
     ".pfx",
+    ".p12",
     ".agekey",
 )
 
@@ -67,6 +68,18 @@ _READ_ONLY_DENIED_BINARIES = frozenset({
     "launchctl",
     "sudo",
     "su",
+    "doas",
+    "chroot",
+    "nohup",
+    "nice",
+    "timeout",
+    "caffeinate",
+    "arch",
+    "script",
+    "awk",
+    "gawk",
+    "nawk",
+    "mawk",
     "xargs",
     "find",
 })
@@ -202,6 +215,135 @@ def _pattern_variants(pattern: str) -> list[str]:
     return variants
 
 
+def _validate_read_only_git_branch(sub_args: list[str]) -> None:
+    denied_long = {
+        "--delete",
+        "--move",
+        "--copy",
+        "--force",
+        "--set-upstream-to",
+        "--unset-upstream",
+        "--edit-description",
+        "--track",
+        "--create-reflog",
+    }
+    denied_short_chars = frozenset("dDmMcCufFt")
+    value_opts = {"--contains", "--no-contains", "--points-at", "--sort", "--format"}
+    opt_value_opts = {"--merged", "--no-merged"}
+
+    list_mode = False
+    positional: list[str] = []
+    i = 0
+    while i < len(sub_args):
+        tok = sub_args[i]
+        if tok == "--":
+            positional.extend(sub_args[i + 1 :])
+            break
+        if tok in denied_long or tok.startswith(("--set-upstream-to=", "--track=")):
+            raise ValueError(f"git branch flag {tok!r} is denied in read-only mode")
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            short = tok[1:]
+            if any(ch in denied_short_chars for ch in short):
+                raise ValueError(f"git branch flag {tok!r} is denied in read-only mode")
+            if "l" in short:
+                list_mode = True
+            i += 1
+            continue
+        if tok == "--list":
+            list_mode = True
+            i += 1
+            continue
+        if tok in value_opts:
+            if i + 1 >= len(sub_args):
+                raise ValueError(f"git branch option {tok!r} is missing its argument")
+            i += 2
+            continue
+        if tok in opt_value_opts:
+            if i + 1 < len(sub_args) and not sub_args[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        positional.append(tok)
+        i += 1
+
+    if positional and not list_mode:
+        raise ValueError(
+            f"git branch creation ({positional[0]!r}) is denied in read-only mode"
+        )
+
+
+def _validate_read_only_git_tag(sub_args: list[str]) -> None:
+    denied_long = {
+        "--delete",
+        "--force",
+        "--annotate",
+        "--sign",
+        "--local-user",
+        "--message",
+        "--file",
+        "--cleanup",
+        "--create-reflog",
+        "--edit",
+        "--no-sign",
+    }
+    denied_short_chars = frozenset("dfasumF")
+    value_opts = {"--contains", "--no-contains", "--points-at", "--sort", "--format"}
+    opt_value_opts = {"--merged", "--no-merged"}
+
+    inspect_mode = False
+    positional: list[str] = []
+    i = 0
+    while i < len(sub_args):
+        tok = sub_args[i]
+        if tok == "--":
+            positional.extend(sub_args[i + 1 :])
+            break
+        if tok in denied_long or tok.startswith(
+            ("--local-user=", "--message=", "--file=", "--cleanup=")
+        ):
+            raise ValueError(f"git tag flag {tok!r} is denied in read-only mode")
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            short = tok[1:]
+            if any(ch in denied_short_chars for ch in short):
+                raise ValueError(f"git tag flag {tok!r} is denied in read-only mode")
+            if "l" in short or "v" in short:
+                inspect_mode = True
+            if tok == "-n" and i + 1 < len(sub_args) and sub_args[i + 1].isdigit():
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok in {"--list", "--verify"}:
+            inspect_mode = True
+            i += 1
+            continue
+        if tok in value_opts:
+            if i + 1 >= len(sub_args):
+                raise ValueError(f"git tag option {tok!r} is missing its argument")
+            i += 2
+            continue
+        if tok in opt_value_opts:
+            if i + 1 < len(sub_args) and not sub_args[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        positional.append(tok)
+        i += 1
+
+    if positional and not inspect_mode:
+        raise ValueError(
+            f"git tag creation ({positional[0]!r}) is denied in read-only mode"
+        )
+
+
 def _validate_read_only_argv(argv: list[str]) -> None:
     prog = os.path.basename(argv[0]).lower()
     if prog.endswith(".exe"):
@@ -228,24 +370,36 @@ def _validate_read_only_argv(argv: list[str]) -> None:
                 raise ValueError(f"Inline code flag '-c' on {prog!r} is denied in read-only mode")
 
     if prog in {"node", "nodejs", "perl", "deno", "bun"} or prog.startswith("ruby"):
-        if prog == "deno" and args and args[0] == "eval":
-            raise ValueError("'deno eval' is denied in read-only mode")
+        if prog == "deno":
+            for arg in args:
+                if arg == "--":
+                    break
+                if arg.startswith("-"):
+                    continue
+                if arg in {"eval", "repl", "install", "uninstall", "upgrade", "compile"}:
+                    raise ValueError(f"'deno {arg}' is denied in read-only mode")
+                break
         for arg in args:
             if arg in {"-e", "-E", "--eval", "-p", "--print"} or arg.startswith(
-                ("-e", "--eval=", "--print=")
+                ("-e", "-p", "--eval=", "--print=")
             ):
                 raise ValueError(
                     f"Inline evaluation flag {arg!r} on {prog!r} is denied in read-only mode"
                 )
             if (
-                (prog == "perl" or prog.startswith("ruby"))
+                (prog in {"node", "nodejs", "bun", "perl"} or prog.startswith("ruby"))
                 and arg.startswith("-")
                 and not arg.startswith("--")
-                and ("e" in arg[1:] or "E" in arg[1:])
             ):
-                raise ValueError(
-                    f"Inline evaluation flag {arg!r} on {prog!r} is denied in read-only mode"
-                )
+                short_flags = arg[1:]
+                if (
+                    "e" in short_flags
+                    or "E" in short_flags
+                    or (prog in {"node", "nodejs", "bun"} and "p" in short_flags)
+                ):
+                    raise ValueError(
+                        f"Inline evaluation flag {arg!r} on {prog!r} is denied in read-only mode"
+                    )
 
     if prog in {"sed", "gsed", "perl"} or prog.startswith("ruby"):
         for arg in args:
@@ -289,46 +443,19 @@ def _validate_read_only_argv(argv: list[str]) -> None:
                 f"git subcommand {subcmd!r} is not allowed in read-only mode"
             )
 
-        for rest_arg in args[idx:]:
+        sub_args = args[idx:]
+        for rest_arg in sub_args:
             if (
                 rest_arg == "--output"
                 or rest_arg.startswith("--output=")
                 or rest_arg == "--ext-diff"
             ):
                 raise ValueError(f"git option {rest_arg!r} is denied in read-only mode")
-            if subcmd == "branch" and (
-                rest_arg
-                in {
-                    "-d",
-                    "-D",
-                    "--delete",
-                    "-m",
-                    "-M",
-                    "--move",
-                    "-c",
-                    "-C",
-                    "--copy",
-                    "--set-upstream-to",
-                    "-u",
-                    "--unset-upstream",
-                    "--edit-description",
-                }
-                or rest_arg.startswith("--set-upstream-to=")
-            ):
-                raise ValueError(f"git branch flag {rest_arg!r} is denied in read-only mode")
-            if subcmd == "tag" and rest_arg in {
-                "-d",
-                "--delete",
-                "-f",
-                "--force",
-                "-a",
-                "--annotate",
-                "-s",
-                "--sign",
-                "-u",
-                "-m",
-            }:
-                raise ValueError(f"git tag flag {rest_arg!r} is denied in read-only mode")
+
+        if subcmd == "branch":
+            _validate_read_only_git_branch(sub_args)
+        elif subcmd == "tag":
+            _validate_read_only_git_tag(sub_args)
 
 
 def parse_and_validate_command(

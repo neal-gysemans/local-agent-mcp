@@ -1,3 +1,4 @@
+from collections import deque
 import os
 import re
 import signal
@@ -15,6 +16,7 @@ from .safety import (
 )
 
 MAX_FULL_READ_BYTES = 2 * 1024 * 1024
+MAX_EDIT_BYTES = 16 * 1024 * 1024
 
 IGNORED_DIRS = frozenset({
     ".git",
@@ -48,6 +50,62 @@ def truncate_middle(text: str, max_chars: int) -> str:
         return text[:max_chars]
     omitted = len(text) - (2 * half)
     return f"{text[:half]}\n... [truncated {omitted} chars] ...\n{text[-half:]}"
+
+
+class _BoundedMiddleBuffer:
+    """Stream chunks in O(max_chars) memory while matching `truncate_middle` output."""
+
+    def __init__(self, max_chars: int) -> None:
+        self._max = max(0, max_chars)
+        self._half = max((self._max - 64) // 2, 0)
+        self.total_chars = 0
+        self._head_parts: list[str] = []
+        self._head_len = 0
+        self._tail_parts: deque[str] = deque()
+        self._tail_len = 0
+
+    def append(self, chunk: str) -> None:
+        if not chunk:
+            return
+        c_len = len(chunk)
+        self.total_chars += c_len
+        if self._max <= 0:
+            return
+
+        if self._head_len < self._max:
+            need = self._max - self._head_len
+            piece = chunk if c_len <= need else chunk[:need]
+            self._head_parts.append(piece)
+            self._head_len += len(piece)
+
+        if self._half > 0 and self.total_chars > self._max:
+            if not self._tail_parts and self.total_chars - c_len > 0:
+                prev = "".join(self._head_parts)[: self.total_chars - c_len]
+                seed = prev[-self._half :] if len(prev) > self._half else prev
+                if seed:
+                    self._tail_parts.append(seed)
+                    self._tail_len += len(seed)
+            tail_piece = chunk[-self._half :] if c_len > self._half else chunk
+            self._tail_parts.append(tail_piece)
+            self._tail_len += len(tail_piece)
+            while len(self._tail_parts) > 1 and (
+                self._tail_len - len(self._tail_parts[0]) >= self._half
+            ):
+                popped = self._tail_parts.popleft()
+                self._tail_len -= len(popped)
+
+    def render(self) -> tuple[str, bool]:
+        truncated = self.total_chars > self._max
+        if self._max <= 0:
+            return "", self.total_chars > 0
+        if not truncated:
+            return "".join(self._head_parts), False
+        if self._half == 0:
+            return "".join(self._head_parts)[: self._max], True
+        head = "".join(self._head_parts)[: self._half]
+        tail = "".join(self._tail_parts)[-self._half :]
+        omitted = self.total_chars - (2 * self._half)
+        return f"{head}\n... [truncated {omitted} chars] ...\n{tail}", True
 
 
 def _parse_optional_int(value: Optional[int], name: str) -> Optional[int]:
@@ -102,23 +160,22 @@ def read_file(
 
     if s_arg is not None or e_arg is not None:
         s = max(1, s_arg if s_arg is not None else 1)
-        selected: list[str] = []
+        buf = _BoundedMiddleBuffer(max_chars)
         total = 0
         try:
             with open(full, "r", encoding="utf-8", errors="replace") as f:
                 for line_no, line in enumerate(f, start=1):
                     total = line_no
                     if line_no >= s and (e_arg is None or line_no <= e_arg):
-                        selected.append(line)
+                        buf.append(line)
         except OSError as e:
             return {"ok": False, "error": f"Cannot read {path}: {e}"}
 
-        e = min(total, e_arg if e_arg is not None else total)
-        content = "".join(selected) if s <= e else ""
-        truncated = len(content) > max_chars
+        e = max(0, min(total, e_arg if e_arg is not None else total))
+        content, truncated = buf.render() if s <= e else ("", False)
         return {
             "ok": True,
-            "content": truncate_middle(content, max_chars),
+            "content": content,
             "start_line": s,
             "end_line": e,
             "total_lines": total,
@@ -157,7 +214,7 @@ def search_files(
     regex: bool = False,
 ) -> dict:
     """Fast line-numbered text/regex search across project files within `working_dir`."""
-    if not query or not str(query).strip():
+    if not isinstance(query, str) or not query.strip():
         return {"ok": False, "error": "query must not be empty"}
 
     try:
@@ -299,10 +356,11 @@ def list_files(working_dir: str, subdir: str = ".", max_files: int = 500) -> dic
 
     files.sort()
     total = len(files)
-    if total > max_files:
+    cap = max(0, int(max_files))
+    if total > cap:
         return {
             "ok": True,
-            "files": files[:max_files],
+            "files": files[:cap],
             "truncated": True,
             "total_files": total,
         }
@@ -310,6 +368,12 @@ def list_files(working_dir: str, subdir: str = ".", max_files: int = 500) -> dic
 
 
 def write_file(working_dir: str, path: str, content: str) -> dict:
+    if not isinstance(content, str):
+        return {
+            "ok": False,
+            "error": f"content must be a string, got {type(content).__name__}",
+        }
+
     try:
         base = normalize_working_dir(working_dir)
         full = resolve_within(base, path)
@@ -320,8 +384,21 @@ def write_file(working_dir: str, path: str, content: str) -> dict:
     if is_protected_secret_path(path) or is_protected_secret_path(rel):
         return {"ok": False, "error": f"Access to protected secret file is denied: {path}"}
 
-    if os.path.isdir(full) or path.endswith(("/", "\\")):
+    if path.endswith(("/", "\\")):
         return {"ok": False, "error": f"Cannot overwrite directory: {path}"}
+
+    try:
+        st = os.stat(full)
+    except FileNotFoundError:
+        st = None
+    except OSError as e:
+        return {"ok": False, "error": f"Cannot stat {path}: {e}"}
+
+    if st is not None:
+        if stat.S_ISDIR(st.st_mode):
+            return {"ok": False, "error": f"Cannot overwrite directory: {path}"}
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "error": f"Cannot overwrite non-regular file: {path}"}
 
     try:
         parent = os.path.dirname(full)
@@ -342,6 +419,17 @@ def edit_file(
     new_text: str,
     replace_all: bool = False,
 ) -> dict:
+    if not isinstance(old_text, str):
+        return {
+            "ok": False,
+            "error": f"old_text must be a string, got {type(old_text).__name__}",
+        }
+    if not isinstance(new_text, str):
+        return {
+            "ok": False,
+            "error": f"new_text must be a string, got {type(new_text).__name__}",
+        }
+
     try:
         base = normalize_working_dir(working_dir)
         full = resolve_within(base, path)
@@ -361,6 +449,12 @@ def edit_file(
 
     if not stat.S_ISREG(st.st_mode):
         return {"ok": False, "error": f"Not a regular file: {path}"}
+
+    if st.st_size > MAX_EDIT_BYTES:
+        return {
+            "ok": False,
+            "error": f"File {path} is {st.st_size} bytes (exceeds 16 MiB edit limit)",
+        }
 
     if not old_text:
         return {"ok": False, "error": "old_text must not be empty"}
@@ -444,6 +538,9 @@ def run_command(
     *,
     read_only: bool = False,
 ) -> dict:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        return {"ok": False, "error": f"Invalid command timeout: {timeout!r}"}
+
     try:
         base = normalize_working_dir(working_dir)
     except PathEscapeError as e:
@@ -455,6 +552,7 @@ def run_command(
         return {"ok": False, "error": f"Command not allowed by allowlist: {e}"}
 
     env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
     py_bin = os.path.dirname(sys.executable)
     if py_bin:
         raw_path = env.get("PATH", "")
@@ -484,9 +582,18 @@ def run_command(
     except subprocess.TimeoutExpired:
         _kill_process_group(proc)
         try:
-            proc.communicate()
+            proc.communicate(timeout=2)
         except Exception:
-            proc.wait()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
         return {"ok": False, "error": f"Command timed out after {timeout}s"}
     except OSError as e:
         _kill_process_group(proc)
