@@ -1,11 +1,14 @@
 import asyncio
-from typing import Awaitable, Callable, Optional
+import importlib
+from typing import Any, Awaitable, Callable, Optional
 
 try:
-    from mcp.server.mcpserver import Context, MCPServer  # ty: ignore[import-not-found]
+    from mcp.server.mcpserver import Context, MCPServer
     from mcp.types import ToolAnnotations
 except ImportError:  # pragma: no cover - mcp 1.x fallback
-    from mcp.server.fastmcp import Context, FastMCP as MCPServer
+    _fastmcp: Any = importlib.import_module("mcp.server.fastmcp")
+    Context = _fastmcp.Context
+    MCPServer = _fastmcp.FastMCP
     ToolAnnotations = None
 
 from . import fs_tools
@@ -14,6 +17,7 @@ from .executor import SUMMARY_MAX_CHARS, run_execution
 from .ollama_client import OllamaClient
 
 CONSULT_RESPONSE_MAX_CHARS = 8_000
+_MAX_CLIENT_CACHE = 16
 
 CONFIG = Config.from_env()
 _CLIENT_CACHE: dict[tuple[str, int, float], OllamaClient] = {}
@@ -23,10 +27,14 @@ def _annotations(*, read_only: bool, destructive: bool = False):
     if ToolAnnotations is None:
         return None
     return ToolAnnotations(
-        readOnlyHint=read_only,
-        destructiveHint=destructive,
-        openWorldHint=False,
+        read_only_hint=read_only,
+        destructive_hint=destructive,
+        open_world_hint=False,
     )
+
+
+def _normalize_model_arg(requested: Optional[str], cfg: Config) -> str:
+    return (requested or "").strip() or (cfg.default_model or "").strip() or "auto"
 
 
 def _client(config: Optional[Config] = None) -> OllamaClient:
@@ -34,6 +42,8 @@ def _client(config: Optional[Config] = None) -> OllamaClient:
     key = (cfg.ollama_host, cfg.num_ctx, cfg.ollama_timeout)
     cached = _CLIENT_CACHE.get(key)
     if cached is None:
+        if len(_CLIENT_CACHE) >= _MAX_CLIENT_CACHE:
+            _CLIENT_CACHE.pop(next(iter(_CLIENT_CACHE)))
         cached = OllamaClient(
             cfg.ollama_host,
             num_ctx=cfg.num_ctx,
@@ -58,7 +68,7 @@ def select_model(
 ) -> str:
     """Resolve `requested` (or 'auto') against installed/running Ollama models, sizes & RAM."""
     cfg = config if config is not None else CONFIG
-    req = (requested or cfg.default_model or "auto").strip()
+    req = _normalize_model_arg(requested, cfg)
     if req.lower() != "auto":
         return req
     models = client.list_models()
@@ -186,10 +196,11 @@ async def _handle_execute(
             "error": "local_execute is disabled because LOCAL_AGENT_READONLY=1 (use local_scout or local_consult).",
         }
 
+    allow = list(command_allowlist or [])
     on_progress, flush = _make_progress_hook(ctx)
 
     def _work() -> dict:
-        chosen = model or cfg.default_model or "auto"
+        chosen = _normalize_model_arg(model, cfg)
         try:
             client = _client(cfg)
             chosen = select_model(client, model, cfg)
@@ -198,7 +209,7 @@ async def _handle_execute(
                 model=chosen,
                 task=task,
                 working_dir=working_dir,
-                command_allowlist=command_allowlist,
+                command_allowlist=allow,
                 max_turns=max_turns,
                 command_timeout=cfg.command_timeout,
                 read_only=False,
@@ -236,7 +247,7 @@ async def _handle_scout(
     on_progress, flush = _make_progress_hook(ctx)
 
     def _work() -> dict:
-        chosen = model or cfg.default_model or "auto"
+        chosen = _normalize_model_arg(model, cfg)
         try:
             client = _client(cfg)
             chosen = select_model(client, model, cfg)
@@ -269,7 +280,7 @@ async def _handle_consult(
     cfg = bound_config if bound_config is not None else CONFIG
 
     def _work() -> dict:
-        chosen = model or cfg.default_model or "auto"
+        chosen = _normalize_model_arg(model, cfg)
         try:
             client = _client(cfg)
             chosen = select_model(client, model, cfg)
@@ -302,7 +313,8 @@ async def _handle_models(
     bound_config: Optional[Config],
 ) -> dict:
     cfg = bound_config if bound_config is not None else CONFIG
-    if action == "list":
+    act = (action or "list").strip().lower()
+    if act == "list":
         def _list_work() -> dict:
             try:
                 client = _client(cfg)
@@ -312,17 +324,21 @@ async def _handle_models(
 
         return await asyncio.to_thread(_list_work)
 
-    if action == "pull":
+    if act == "pull":
         if cfg.read_only:
-            return {"error": "pull is disabled because LOCAL_AGENT_READONLY=1"}
-        if not name:
-            return {"error": "pull requires a model name"}
+            return {
+                "status": "refused",
+                "error": "pull is disabled because LOCAL_AGENT_READONLY=1",
+            }
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return {"status": "error", "error": "pull requires a model name"}
         on_progress, flush = _make_progress_hook(ctx)
 
         def _pull_work() -> dict:
             try:
                 client = _client(cfg)
-                return client.pull_model(name, on_progress)
+                return client.pull_model(clean_name, on_progress)
             except Exception as exc:
                 return {"status": "error", "error": f"Ollama connection error: {exc}"}
 
@@ -330,7 +346,10 @@ async def _handle_models(
         await flush()
         return res
 
-    return {"error": f"Unknown action: {action!r} (use 'list' or 'pull')"}
+    return {
+        "status": "error",
+        "error": f"Unknown action: {action!r} (use 'list' or 'pull')",
+    }
 
 
 async def local_execute(
@@ -494,7 +513,11 @@ def build_mcp_server(config: Optional[Config] = None) -> MCPServer:
             bound_config=bound,
         )
 
-    @srv.tool(name="local_models", description=local_models.__doc__, annotations=_annotations(read_only=False, destructive=False))
+    @srv.tool(
+        name="local_models",
+        description=local_models.__doc__,
+        annotations=_annotations(read_only=effective_cfg.read_only, destructive=False),
+    )
     async def _srv_local_models(
         action: str = "list",
         name: Optional[str] = None,
